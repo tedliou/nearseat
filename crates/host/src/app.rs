@@ -1,7 +1,7 @@
 //! 選單列 App。平常只有選單列圖示，需要配對或權限時才顯示視窗。
 
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     sync::Arc,
     thread,
 };
@@ -37,6 +37,8 @@ use crate::{
 
 /// 使用者關閉「允許連線」時才會寫入。
 const PAUSED_KEY: &str = "ConnectionsPaused";
+/// 公告失敗時，隔多久重試一次。
+const RETRY_SECONDS: u32 = 5;
 
 thread_local! {
     /// 只在主執行緒使用，讓背景事件可以找到介面。
@@ -51,6 +53,8 @@ struct Ivars {
     listed: RefCell<Vec<Fingerprint>>,
     pairing: RefCell<Option<Retained<NSWindow>>>,
     permissions: RefCell<Option<PermissionWindow>>,
+    /// 啟動後經過的秒數。
+    ticks: Cell<u32>,
 }
 
 struct PermissionWindow {
@@ -98,6 +102,13 @@ define_class!(
         #[unsafe(method(tick:))]
         fn tick(&self, _timer: &NSTimer) {
             self.refresh_permissions();
+            let ticks = self.ivars().ticks.get() + 1;
+            self.ivars().ticks.set(ticks);
+            if ticks.is_multiple_of(RETRY_SECONDS)
+                && let Err(error) = self.ivars().host.retry_advertisement()
+            {
+                eprintln!("{error:#}");
+            }
         }
 
         #[unsafe(method(disconnect:))]
@@ -200,6 +211,7 @@ impl App {
             listed: RefCell::default(),
             pairing: RefCell::default(),
             permissions: RefCell::default(),
+            ticks: Cell::new(0),
         });
         unsafe { msg_send![super(this), init] }
     }

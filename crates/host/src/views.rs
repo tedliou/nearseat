@@ -152,6 +152,7 @@ fn stack(
 ) -> Retained<NSStackView> {
     let stack = NSStackView::stackViewWithViews(&NSArray::from_slice(views), mtm);
     stack.setOrientation(orientation);
-    stack.setHuggingPriority_forOrientation(750.0, NSLayoutConstraintOrientation::Vertical);
+    // 要低於文字抗壓縮的 750，否則巢狀的文字會被壓扁。
+    stack.setHuggingPriority_forOrientation(700.0, NSLayoutConstraintOrientation::Vertical);
     stack
 }

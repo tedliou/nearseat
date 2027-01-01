@@ -117,6 +117,18 @@ impl Host {
         Ok(())
     }
 
+    /// 公告失敗時重試。使用者允許「區域網路」之後，不必重新啟動就能恢復。
+    pub fn retry_advertisement(&self) -> Result<()> {
+        let mut advertisement = self.advertisement.lock().unwrap();
+        if advertisement
+            .as_ref()
+            .is_some_and(Advertisement::has_failed)
+        {
+            *advertisement = Some(Advertisement::start(self.identity.fingerprint())?);
+        }
+        Ok(())
+    }
+
     pub fn disconnect(&self) {
         if let Some(session) = &*self.session.lock().unwrap() {
             close(&session.connection, DISCONNECTED_BY_USER);
