@@ -2,23 +2,19 @@
 
 Nearseat 是區域網路用的遠端桌面，讓 Windows 11 以低延遲操作 Mac。
 
-目前在實驗階段，可以觀看並操作 Mac，也能雙向複製貼上。聲音與自動探索還沒完成。
+目前在實驗階段，可以觀看並操作 Mac，也能雙向複製貼上。聲音還沒完成。
 
 ## 使用
 
-兩台電腦要在同一個區域網路。先在 Mac 啟動 host：
+兩台電腦要在同一個區域網路，並從 [Releases](https://github.com/tedliou/nearseat/releases) 下載相同的版本。
 
-```sh
-nearseat-host
-```
+1. 在 Mac 解壓縮 `nearseat-macos-arm64.tar.gz`，把 Nearseat 移到「應用程式」並打開。第一次打開時，依畫面允許「螢幕錄製」與「輔助使用」。之後 Nearseat 會留在選單列。
+2. 在 Windows 解壓縮 `nearseat-windows-x64.zip` 並執行 `nearseat.exe`，從清單選擇 Mac。
+3. 第一次連線時，在 Windows 輸入 Mac 顯示的 6 位數號碼。之後打開程式就會直接連線。
 
-第一次執行時，在「系統設定 > 隱私權與安全性」的「螢幕錄製」與「輔助使用」允許執行它的終端機程式，再重新啟動 host。接著在 Windows 輸入 Mac 的 IP 位址：
+清單裡找不到 Mac 時，可以輸入 IP 位址連線。這也適用於 Tailscale 這類不會轉送區域網路公告的網路。
 
-```powershell
-nearseat 192.168.1.20
-```
-
-第一次連線時，Mac 會顯示 6 位數號碼，在 Windows 輸入後完成配對，之後會直接連線。
+Mac 版還沒有經過 Apple 公證，從瀏覽器下載後第一次打開會被系統擋下，要在「系統設定 > 隱私權與安全性」選擇「強制打開」。每次更新後也要重新允許權限。
 
 ### 按鍵
 
@@ -38,14 +34,12 @@ nearseat 192.168.1.20
 文字、圖片、檔案與資料夾都可以雙向複製貼上。
 
 - Mac 到 Windows：複製後就能在 Windows 貼上。檔案在貼上時才下載，由檔案總管顯示進度。
-- Windows 到 Mac：切換到 Nearseat 視窗時才會送出。檔案要先傳完才能在 Mac 貼上，進度顯示在標題列。
+- Windows 到 Mac：切換到 Nearseat 視窗時才會送出。檔案要先傳完才能在 Mac 貼上，進度顯示在右下角，也可以取消。
 - 文字與圖片的上限是 64 MB，檔案沒有上限。符號連結與執行權限不會保留。
 - 密碼管理程式標記為機密的內容不會同步。
 - 連線結束後，還沒貼上的 Mac 檔案會從 Windows 剪貼簿移除。
 
 macOS 可能會詢問是否允許讀取剪貼簿，要選擇允許。
-
-關閉視窗時會印出各階段的延遲。
 
 ## 開發
 
@@ -53,8 +47,12 @@ macOS 可能會詢問是否允許讀取剪貼簿，要選擇允許。
 
 | 端 | 系統 | 執行 |
 | --- | --- | --- |
-| host | macOS | `cargo run --release -p nearseat-host` |
-| client | Windows 11 | `cargo run --release -p nearseat -- <Mac 的 IP>` |
+| host | macOS | `cargo build --release -p nearseat-host && scripts/bundle-macos.sh target/release/nearseat-host target && open target/Nearseat.app` |
+| client | Windows 11 | `cargo run --release -p nearseat` |
+
+macOS 依簽署身分記住權限。設定 `SIGN_IDENTITY` 為鑰匙圈裡的簽署憑證名稱，重新編譯後就不必再次允許。
+
+`nearseat <IP> --seconds 20` 會在連線 20 秒後結束，並印出各階段的延遲。
 
 ## 授權
 

@@ -1,4 +1,4 @@
-//! 視窗取得焦點時攔截所有按鍵並送給 Mac，包含 Windows 鍵與 Alt + Tab 這類系統快速鍵。
+//! 操作 Mac 時攔截所有按鍵並送給 Mac，包含 Windows 鍵與 Alt + Tab 這類系統快速鍵。
 
 use std::cell::RefCell;
 
@@ -9,12 +9,12 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW},
+        Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_LWIN, VK_RWIN},
         WindowsAndMessaging::*,
     },
 };
 
-use crate::window::WM_TOGGLE_FULLSCREEN;
+use crate::app::WM_TOGGLE_FULLSCREEN;
 
 const EXTENDED: u16 = 0x100;
 const ENTER: u16 = 0x1C;
@@ -28,18 +28,17 @@ thread_local! {
 
 struct State {
     hwnd: HWND,
-    inputs: UnboundedSender<Input>,
-    focused: bool,
+    /// 目前操作的 Mac。`None` 時按鍵照常交給 Windows。
+    inputs: Option<UnboundedSender<Input>>,
     /// 已攔截按下、還沒放開的按鍵。
     held: Vec<u16>,
 }
 
 /// 在目前的執行緒安裝攔截程序。執行緒要持續處理視窗訊息。
-pub fn install(hwnd: HWND, inputs: UnboundedSender<Input>) -> Result<()> {
+pub fn install(hwnd: HWND) -> Result<()> {
     STATE.set(Some(State {
         hwnd,
-        inputs,
-        focused: unsafe { GetForegroundWindow() } == hwnd,
+        inputs: None,
         held: Vec::new(),
     }));
     unsafe {
@@ -49,19 +48,13 @@ pub fn install(hwnd: HWND, inputs: UnboundedSender<Input>) -> Result<()> {
     Ok(())
 }
 
-/// 停止送出輸入。攔截程序會在程式結束時由系統移除。
-pub fn uninstall() {
-    STATE.take();
-}
-
-pub fn set_focused(focused: bool) {
+/// 開始把按鍵送給 Mac，或在視窗失去焦點、連線結束時停止。
+pub fn set_target(inputs: Option<UnboundedSender<Input>>) {
     STATE.with_borrow_mut(|state| {
         let Some(state) = state else { return };
-        state.focused = focused;
-        if !focused {
-            // 按住的按鍵之後放開時仍要攔截，所以保留 `held`，只通知 Mac 放開。
-            let _ = state.inputs.send(Input::ReleaseAll);
-        }
+        // 按住的按鍵之後放開時仍要攔截，所以保留 `held`，只通知 Mac 放開。
+        state.send(Input::ReleaseAll);
+        state.inputs = inputs;
     });
 }
 
@@ -87,10 +80,10 @@ impl State {
                 return false;
             };
             self.held.remove(index);
-            let _ = self.inputs.send(Input::Key { scan, down: false });
+            self.send(Input::Key { scan, down: false });
             return true;
         }
-        if !self.focused {
+        if self.inputs.is_none() {
             return false;
         }
         let repeat = self.held.contains(&scan);
@@ -105,8 +98,14 @@ impl State {
             }
             return true;
         }
-        let _ = self.inputs.send(Input::Key { scan, down: true });
+        self.send(Input::Key { scan, down: true });
         true
+    }
+
+    fn send(&self, input: Input) {
+        if let Some(inputs) = &self.inputs {
+            let _ = inputs.send(input);
+        }
     }
 
     /// 左右兩個按鍵都算。
@@ -122,7 +121,9 @@ fn scan_code(event: &KBDLLHOOKSTRUCT) -> u16 {
         let extended = if scan & 0xFF00 == 0 { 0 } else { EXTENDED };
         return scan & 0xFF | extended;
     }
-    let extended = if event.flags.contains(LLKHF_EXTENDED) {
+    // 改鍵工具送出的 Windows 鍵不一定帶有延伸鍵的標記。
+    let windows_key = [VK_LWIN.0, VK_RWIN.0].contains(&(event.vkCode as u16));
+    let extended = if windows_key || event.flags.contains(LLKHF_EXTENDED) {
         EXTENDED
     } else {
         0

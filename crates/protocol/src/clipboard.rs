@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::UNIX_EPOCH,
 };
@@ -85,8 +85,12 @@ impl Content {
 }
 
 /// 傳送檔案的進度。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Progress {
+    /// 複製的第一個項目。
+    pub name: String,
+    /// 一起複製的項目數，不含資料夾裡的內容。
+    pub items: usize,
     pub sent: u64,
     pub total: u64,
 }
@@ -96,6 +100,9 @@ struct Offered {
     paths: Vec<PathBuf>,
     total: u64,
     sent: AtomicU64,
+    name: String,
+    items: usize,
+    cancelled: AtomicBool,
 }
 
 /// 本機最近一次複製的檔案，供對方要求內容。
@@ -116,12 +123,24 @@ impl Outbox {
             paths,
             total,
             sent: AtomicU64::new(0),
+            name: entries
+                .first()
+                .map_or(String::new(), |entry| entry.path[0].clone()),
+            items: copied.len(),
+            cancelled: AtomicBool::new(false),
         }));
         Ok(FileList { id, entries })
     }
 
     pub fn clear(&self) {
         self.0.lock().unwrap().take();
+    }
+
+    /// 停止傳送目前的檔案，對方會放棄已經收到的部分。
+    pub fn cancel(&self) {
+        if let Some(offered) = self.0.lock().unwrap().take() {
+            offered.cancelled.store(true, Ordering::Relaxed);
+        }
     }
 
     /// 回應對方的檔案要求，直到連線結束。
@@ -162,6 +181,10 @@ impl Outbox {
         send.set_priority(FILE_PRIORITY)?;
         let mut buffer = vec![0; CHUNK_SIZE];
         loop {
+            if offered.cancelled.load(Ordering::Relaxed) {
+                send.reset(0u8.into())?;
+                return Ok(());
+            }
             let length = file.read(&mut buffer).await?;
             if length == 0 {
                 break;
@@ -169,6 +192,8 @@ impl Outbox {
             send.write_all(&buffer[..length]).await?;
             let sent = offered.sent.fetch_add(length as u64, Ordering::Relaxed) + length as u64;
             progress(Progress {
+                name: offered.name.clone(),
+                items: offered.items,
                 sent,
                 total: offered.total,
             });

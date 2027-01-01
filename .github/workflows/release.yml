@@ -28,18 +28,15 @@ jobs:
         include:
           - os: macos-latest
             package: nearseat-host
-            binary: nearseat-host
-            archive: nearseat-host-macos-arm64
+            archive: nearseat-macos-arm64.tar.gz
           - os: windows-latest
             package: nearseat
-            binary: nearseat.exe
-            archive: nearseat-windows-x64
+            archive: nearseat-windows-x64.zip
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
       NEARSEAT_VERSION: ${{ needs.version.outputs.tag }}
       PACKAGE: ${{ matrix.package }}
-      BINARY: ${{ matrix.binary }}
       ARCHIVE: ${{ matrix.archive }}
     defaults:
       run:
@@ -50,11 +47,16 @@ jobs:
           persist-credentials: false
       - run: cargo build --locked --release -p "$PACKAGE"
       # tar 會保留 macOS 的執行權限
-      - run: tar -czf "$ARCHIVE.tar.gz" -C target/release "$BINARY"
+      - if: runner.os == 'macOS'
+        run: |
+          bash scripts/bundle-macos.sh target/release/nearseat-host . "$NEARSEAT_VERSION"
+          tar -czf "$ARCHIVE" Nearseat.app
+      - if: runner.os == 'Windows'
+        run: 7z a "$ARCHIVE" ./target/release/nearseat.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.archive }}
-          path: ${{ matrix.archive }}.tar.gz
+          path: ${{ matrix.archive }}
           if-no-files-found: error
 
   publish:
@@ -73,4 +75,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.version.outputs.tag }}
-        run: gh release create "$TAG" dist/*.tar.gz --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+        run: gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "$TAG" --generate-notes

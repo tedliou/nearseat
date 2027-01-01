@@ -17,9 +17,8 @@ use tokio::runtime::Handle;
 use windows::{
     Win32::{
         Foundation::{
-            DATA_S_SAMEFORMATETC, DV_E_FORMATETC, DV_E_LINDEX, E_NOTIMPL, E_OUTOFMEMORY, FILETIME,
-            HGLOBAL, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK, STG_E_INVALIDFUNCTION,
-            STG_E_READFAULT,
+            DATA_S_SAMEFORMATETC, DV_E_FORMATETC, DV_E_LINDEX, E_NOTIMPL, E_OUTOFMEMORY, HGLOBAL,
+            OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK, STG_E_INVALIDFUNCTION, STG_E_READFAULT,
         },
         Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL},
         System::{
@@ -43,8 +42,7 @@ use windows::{
     core::{BOOL, HRESULT, Ref, Result as WinResult, implement},
 };
 
-/// 1601 年到 1970 年的秒數，Windows 的時間從 1601 年起算。
-const UNIX_EPOCH_IN_FILETIME: u64 = 11_644_473_600;
+use crate::format::file_time;
 
 pub fn create(list: FileList, connection: Connection, runtime: Handle) -> IDataObject {
     VirtualFiles {
@@ -346,8 +344,6 @@ fn descriptors(entries: &[Entry]) -> Vec<u8> {
     data.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for entry in entries {
         let size = entry.size.unwrap_or(0);
-        let seconds = entry.modified.saturating_add(UNIX_EPOCH_IN_FILETIME);
-        let time = seconds.saturating_mul(10_000_000);
         let attributes = if entry.size.is_some() {
             FILE_ATTRIBUTE_NORMAL
         } else {
@@ -357,10 +353,7 @@ fn descriptors(entries: &[Entry]) -> Vec<u8> {
         let mut descriptor = FILEDESCRIPTORW {
             dwFlags: flags as u32 | FD_UNICODE.0 as u32,
             dwFileAttributes: attributes.0,
-            ftLastWriteTime: FILETIME {
-                dwLowDateTime: time as u32,
-                dwHighDateTime: (time >> 32) as u32,
-            },
+            ftLastWriteTime: file_time(entry.modified),
             nFileSizeHigh: (size >> 32) as u32,
             nFileSizeLow: size as u32,
             ..Default::default()
