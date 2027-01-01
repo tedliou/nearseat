@@ -28,7 +28,14 @@ pub async fn run(allow: IpAddr, bitrate: u32) -> Result<()> {
             incoming.refuse();
             continue;
         }
-        let result = async { serve(incoming.await?, bitrate).await }.await;
+        let result = async {
+            let connection = incoming.await?;
+            let result = serve(&connection, bitrate).await;
+            // 回應時鐘量測的工作也持有連線，要明確關閉，client 才會立刻知道。
+            connection.close(0u8.into(), b"");
+            result
+        }
+        .await;
         match result {
             Ok(()) => println!("連線結束"),
             Err(error) => println!("連線結束：{error:#}"),
@@ -37,7 +44,7 @@ pub async fn run(allow: IpAddr, bitrate: u32) -> Result<()> {
     Ok(())
 }
 
-async fn serve(connection: Connection, bitrate: u32) -> Result<()> {
+async fn serve(connection: &Connection, bitrate: u32) -> Result<()> {
     println!("{} 已連線", connection.remote_address().ip());
     task::spawn(answer_pings(connection.clone()));
 

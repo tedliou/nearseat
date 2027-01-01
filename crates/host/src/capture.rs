@@ -68,6 +68,8 @@ impl Output {
 /// 擷取主螢幕並編碼，捨棄時停止。
 pub struct Capture {
     stream: Retained<SCStream>,
+    // SCStream 不會持有接收畫面的物件，提早釋放時擷取會中斷。
+    _output: Retained<Output>,
     _queue: DispatchRetained<DispatchQueue>,
 }
 
@@ -140,6 +142,7 @@ impl Capture {
             println!("擷取 {width} × {height}，{} Mbps", bitrate / 1_000_000);
             Ok(Self {
                 stream,
+                _output: output,
                 _queue: queue,
             })
         }
