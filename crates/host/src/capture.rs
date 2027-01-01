@@ -107,7 +107,8 @@ impl Capture {
             config.setMinimumFrameInterval(kCMTimeZero);
             config.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
             config.setQueueDepth(5);
-            config.setShowsCursor(true);
+            // 游標由 Windows 繪製，移動時不必等待影像往返。
+            config.setShowsCursor(false);
 
             let encoder = Encoder::new(
                 width as i32,

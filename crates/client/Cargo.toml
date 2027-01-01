@@ -11,7 +11,6 @@ publish.workspace = true
 anyhow.workspace = true
 nearseat-protocol.workspace = true
 quinn.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio.workspace = true
 
 [dependencies.windows]
