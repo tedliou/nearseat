@@ -1,0 +1,8 @@
+[package]
+name = "nearseat"
+description = "Windows 端，顯示 Mac 畫面並送出輸入"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
