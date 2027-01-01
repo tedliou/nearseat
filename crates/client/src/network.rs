@@ -1,21 +1,20 @@
 use std::{
+    io::{self, Write},
     net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, mpsc::Sender},
+    sync::mpsc::Sender,
     time::Duration,
 };
 
-use anyhow::{Context, Result};
-use nearseat_protocol::{ALPN, FrameHeader, MAX_FRAME_BYTES, Ping, Pong, now_ns};
-use quinn::{
-    ClientConfig, Connection, Endpoint, TransportConfig, crypto::rustls::QuicClientConfig,
+use anyhow::{Context, Result, bail, ensure};
+use nearseat_protocol::{
+    CursorHeader, FrameHeader, Input, MAX_CURSOR_SIZE, MAX_FRAME_BYTES, Ping, Pong,
+    identity::{Fingerprint, Identity},
+    now_ns,
+    pairing::{self, Peers},
+    tls,
 };
-use rustls::{
-    DigitallySignedStruct, SignatureScheme,
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::CryptoProvider,
-    pki_types::{CertificateDer, ServerName, UnixTime},
-};
-use tokio::{sync::oneshot, task, time};
+use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
+use tokio::{sync::mpsc::UnboundedReceiver, task, time};
 
 use crate::window::Event;
 
@@ -27,28 +26,110 @@ pub struct Frame {
     pub data: Vec<u8>,
 }
 
-/// 接收影像直到連線中斷或 `stop` 收到通知。
-#[tokio::main]
-pub async fn run(host: SocketAddr, events: Sender<Event>, stop: oneshot::Receiver<()>) {
-    let result = tokio::select! {
-        result = receive(host, &events) => result,
-        _ = stop => return,
-    };
-    if let Err(error) = result {
-        let _ = events.send(Event::Disconnected(error));
+pub struct Cursor {
+    pub header: CursorHeader,
+    /// 預乘透明度的 BGRA 像素。
+    pub pixels: Vec<u8>,
+}
+
+/// 已確認身分的連線。
+pub struct Link {
+    endpoint: Endpoint,
+    connection: Connection,
+    send: SendStream,
+    recv: RecvStream,
+}
+
+impl Link {
+    /// 連線到 Mac。第一次連線時會要求輸入 Mac 顯示的號碼。
+    pub async fn open(host: SocketAddr) -> Result<Self> {
+        let identity = Identity::load()?;
+        let endpoint = Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into())?;
+        let connection = endpoint
+            .connect_with(tls::client_config(&identity)?, host, "nearseat")?
+            .await
+            .with_context(|| format!("連不上 {host}"))?;
+        let (send, recv) = connection.open_bi().await?;
+        let mut link = Self {
+            endpoint,
+            connection,
+            send,
+            recv,
+        };
+        match link.authorize(&identity).await {
+            Ok(()) => Ok(link),
+            Err(error) => Err(link.explain(error).await),
+        }
+    }
+
+    async fn authorize(&mut self, identity: &Identity) -> Result<()> {
+        let host = Fingerprint::of_peer(&self.connection)?;
+        let known = identity.is_paired(host);
+        self.send.write_all(&[known.into()]).await?;
+        let mut paired = [0];
+        self.recv.read_exact(&mut paired).await?;
+        if paired == [1] {
+            // 沒有配對過的 Mac 不能自行宣稱已經配對。
+            ensure!(known, "對方不是已配對的 Mac");
+            return Ok(());
+        }
+        let pin = tokio::select! {
+            pin = task::spawn_blocking(ask_pin) => pin??,
+            error = self.connection.closed() => return Err(error.into()),
+        };
+        let peers = Peers {
+            host,
+            client: identity.fingerprint(),
+        };
+        if !pairing::request(&mut self.send, &mut self.recv, &pin, peers).await? {
+            bail!("號碼不正確");
+        }
+        identity.add_paired(host)
+    }
+
+    /// host 關閉連線時會附上原因，比讀寫失敗的訊息更有幫助。
+    async fn explain(&self, error: anyhow::Error) -> anyhow::Error {
+        // stream 可能比關閉訊息早一點結束。
+        let closed = time::timeout(Duration::from_millis(500), self.connection.closed());
+        match closed.await {
+            Ok(quinn::ConnectionError::ApplicationClosed(close)) => {
+                anyhow::anyhow!("{}", String::from_utf8_lossy(&close.reason))
+            }
+            _ => error,
+        }
+    }
+
+    /// 接收影像並送出輸入，直到連線中斷或 `inputs` 的傳送端都捨棄。
+    pub async fn run(mut self, events: Sender<Event>, inputs: UnboundedReceiver<Input>) {
+        let result = tokio::select! {
+            result = receive_frames(&self.connection, &events) => result,
+            result = measure_clock(&mut self.send, &mut self.recv, &events) => result,
+            result = send_inputs(&self.connection, inputs) => result,
+        };
+        if let Err(error) = result {
+            let _ = events.send(Event::Disconnected(self.explain(error).await));
+        }
+        self.connection.close(VarInt::from_u32(0), b"");
+        // 等關閉訊息送出，Mac 才會立刻停止擷取。
+        let _ = time::timeout(Duration::from_secs(1), self.endpoint.wait_idle()).await;
     }
 }
 
-async fn receive(host: SocketAddr, events: &Sender<Event>) -> Result<()> {
-    let endpoint = Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into())?;
-    let connection = endpoint
-        .connect_with(client_config()?, host, "nearseat")?
-        .await
-        .with_context(|| format!("連不上 {host}"))?;
-    let connection = CloseOnDrop(connection);
-    task::spawn(measure_clock(connection.0.clone(), events.clone()));
+fn ask_pin() -> Result<String> {
+    print!("輸入 Mac 顯示的 6 位數號碼：");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    line.retain(|character| character.is_ascii_digit());
+    Ok(line)
+}
+
+async fn receive_frames(connection: &Connection, events: &Sender<Event>) -> Result<()> {
+    // host 開啟的第一條是游標，之後每條是一張畫面。
+    let cursors = connection.accept_uni().await?;
+    task::spawn(receive_cursors(cursors, events.clone()));
     loop {
-        let mut stream = connection.0.accept_uni().await.context("連線中斷")?;
+        let mut stream = connection.accept_uni().await.context("連線中斷")?;
         let header = FrameHeader::read(&mut stream).await?;
         let data = stream.read_to_end(MAX_FRAME_BYTES).await?;
         let received_ns = now_ns();
@@ -60,14 +141,27 @@ async fn receive(host: SocketAddr, events: &Sender<Event>) -> Result<()> {
     }
 }
 
-async fn measure_clock(connection: Connection, events: Sender<Event>) -> Result<()> {
-    let (mut send, mut recv) = connection.open_bi().await?;
+async fn receive_cursors(mut stream: RecvStream, events: Sender<Event>) -> Result<()> {
+    loop {
+        let header = CursorHeader::read(&mut stream).await?;
+        ensure!(header.width <= MAX_CURSOR_SIZE && header.height <= MAX_CURSOR_SIZE);
+        let mut pixels = vec![0; (header.width * header.height * 4) as usize];
+        stream.read_exact(&mut pixels).await?;
+        events.send(Event::Cursor(Cursor { header, pixels }))?;
+    }
+}
+
+async fn measure_clock(
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    events: &Sender<Event>,
+) -> Result<()> {
     let mut interval = time::interval(PING_INTERVAL);
     loop {
         interval.tick().await;
         let client_ns = now_ns();
-        Ping { client_ns }.write(&mut send).await?;
-        let pong = Pong::read(&mut recv).await?;
+        Ping { client_ns }.write(send).await?;
+        let pong = Pong::read(recv).await?;
         events.send(Event::Clock {
             pong,
             received_ns: now_ns(),
@@ -75,69 +169,12 @@ async fn measure_clock(connection: Connection, events: Sender<Event>) -> Result<
     }
 }
 
-/// 讓 host 立即停止擷取，不必等逾時。
-struct CloseOnDrop(Connection);
-
-impl Drop for CloseOnDrop {
-    fn drop(&mut self) {
-        self.0.close(0u8.into(), b"");
+async fn send_inputs(connection: &Connection, mut inputs: UnboundedReceiver<Input>) -> Result<()> {
+    let mut stream = connection.open_uni().await?;
+    // 輸入優先於其他資料。
+    stream.set_priority(1)?;
+    while let Some(input) = inputs.recv().await {
+        input.write(&mut stream).await?;
     }
-}
-
-fn client_config() -> Result<ClientConfig> {
-    #[expect(deprecated, reason = "aws-lc-rs 需要額外的 C 編譯環境")]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyHost(provider)))
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![ALPN.to_vec()];
-
-    let mut transport = TransportConfig::default();
-    transport.max_idle_timeout(Some(Duration::from_secs(5).try_into()?));
-    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    config.transport_config(Arc::new(transport));
-    Ok(config)
-}
-
-/// 還沒有配對流程，所以接受任何憑證。連線有加密，但無法確認對方就是指定的 Mac。
-#[derive(Debug)]
-struct AcceptAnyHost(Arc<CryptoProvider>);
-
-impl ServerCertVerifier for AcceptAnyHost {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        let algorithms = &self.0.signature_verification_algorithms;
-        rustls::crypto::verify_tls12_signature(message, cert, signature, algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        signature: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        let algorithms = &self.0.signature_verification_algorithms;
-        rustls::crypto::verify_tls13_signature(message, cert, signature, algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
+    Ok(())
 }

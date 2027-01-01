@@ -1,0 +1,264 @@
+//! 把 client 的輸入轉換成 macOS 事件。
+
+use std::{
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    thread,
+    time::{Duration, Instant},
+};
+
+use nearseat_protocol::Input;
+use objc2_core_foundation::{CFRetained, CGPoint};
+use objc2_core_graphics::{
+    CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID,
+    CGEventTapLocation, CGEventType, CGMainDisplayID, CGMouseButton, CGScrollEventUnit,
+};
+
+use crate::keyboard::{self, Action, KeyCode, Keyboard};
+
+/// 滾輪一格捲動的距離，和 Windows 瀏覽器的預設值相同。
+const PIXELS_PER_NOTCH: f64 = 100.0;
+const SCROLL_TICK: Duration = Duration::from_millis(8);
+/// 每次送出剩餘距離的比例，一格大約在 100 ms 內捲完。
+const SCROLL_STEP: f64 = 0.3;
+/// macOS 預設的連按間隔與容許位移。
+const MULTI_CLICK_TIME: Duration = Duration::from_millis(500);
+const MULTI_CLICK_DISTANCE: f64 = 4.0;
+
+/// 啟動專用的執行緒。捨棄傳送端時會放開所有按鍵並結束。
+pub fn spawn() -> Sender<Input> {
+    let (sender, inputs) = mpsc::channel();
+    thread::spawn(move || Injector::new().run(&inputs));
+    sender
+}
+
+struct Click {
+    button: u8,
+    position: CGPoint,
+    time: Instant,
+    count: i64,
+}
+
+struct Injector {
+    source: Option<CFRetained<CGEventSource>>,
+    keyboard: Keyboard,
+    modifiers: Vec<KeyCode>,
+    position: CGPoint,
+    buttons: Vec<u8>,
+    click: Option<Click>,
+    /// 還沒送出的捲動像素，依序是垂直與水平。
+    scroll: [f64; 2],
+}
+
+impl Injector {
+    fn new() -> Self {
+        Self {
+            source: CGEventSource::new(CGEventSourceStateID::HIDSystemState),
+            keyboard: Keyboard::default(),
+            modifiers: Vec::new(),
+            position: CGPoint::default(),
+            buttons: Vec::new(),
+            click: None,
+            scroll: [0.0; 2],
+        }
+    }
+
+    fn run(mut self, inputs: &Receiver<Input>) {
+        let mut next_tick = Instant::now();
+        loop {
+            let input = if self.scroll == [0.0; 2] {
+                next_tick = Instant::now();
+                inputs.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                inputs.recv_timeout(next_tick.saturating_duration_since(Instant::now()))
+            };
+            match input {
+                Ok(input) => self.apply(input),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if Instant::now() >= next_tick && self.scroll != [0.0; 2] {
+                self.scroll_step();
+                next_tick += SCROLL_TICK;
+            }
+        }
+        self.apply(Input::ReleaseAll);
+    }
+
+    fn apply(&mut self, input: Input) {
+        match input {
+            Input::Key { scan, down } => {
+                let actions = self.keyboard.key(scan, down);
+                self.perform(actions);
+            }
+            Input::Move { x, y } => {
+                let bounds = CGDisplayBounds(CGMainDisplayID());
+                let scale = |value: u16, length: f64| f64::from(value) / 65535.0 * (length - 1.0);
+                self.position = CGPoint {
+                    x: bounds.origin.x + scale(x, bounds.size.width),
+                    y: bounds.origin.y + scale(y, bounds.size.height),
+                };
+                let kind = match self.buttons.last() {
+                    None => CGEventType::MouseMoved,
+                    Some(0) => CGEventType::LeftMouseDragged,
+                    Some(1) => CGEventType::RightMouseDragged,
+                    Some(_) => CGEventType::OtherMouseDragged,
+                };
+                let button = self.buttons.last().copied().unwrap_or(0);
+                let count = self.click.as_ref().map_or(0, |click| click.count);
+                self.mouse(
+                    kind,
+                    button,
+                    if self.buttons.is_empty() { 0 } else { count },
+                );
+            }
+            Input::Button { button, down } if button <= 4 => self.button(button, down),
+            Input::Button { .. } => {}
+            Input::Scroll { x, y } => {
+                let pixels = |value: i32| f64::from(value) / 120.0 * PIXELS_PER_NOTCH;
+                // macOS 的水平方向和 Windows 相反。
+                for (remaining, added) in self.scroll.iter_mut().zip([pixels(y), -pixels(x)]) {
+                    // 反向捲動時立刻停下，不必等前一次捲完。
+                    if *remaining * added < 0.0 {
+                        *remaining = 0.0;
+                    }
+                    *remaining += added;
+                }
+            }
+            Input::ReleaseAll => {
+                let actions = self.keyboard.release_all();
+                self.perform(actions);
+                for button in self.buttons.clone() {
+                    self.button(button, false);
+                }
+                self.scroll = [0.0; 2];
+            }
+        }
+    }
+
+    fn perform(&mut self, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::Key { code, down, repeat } => self.key(code, down, repeat),
+                Action::SwitchInputSource => self.switch_input_source(),
+            }
+        }
+    }
+
+    /// 送出系統預設的「選擇上一個輸入方式」快速鍵 Control + Space。
+    fn switch_input_source(&mut self) {
+        // 從 Win + Space 觸發時 Control 已經按住。
+        let held = self.modifiers.contains(&keyboard::CONTROL);
+        if !held {
+            self.key(keyboard::CONTROL, true, false);
+        }
+        self.key(keyboard::SPACE, true, false);
+        self.key(keyboard::SPACE, false, false);
+        if !held {
+            self.key(keyboard::CONTROL, false, false);
+        }
+    }
+
+    fn key(&mut self, code: KeyCode, down: bool, repeat: bool) {
+        if keyboard::is_modifier(code) {
+            self.modifiers.retain(|held| *held != code);
+            if down {
+                self.modifiers.push(code);
+            }
+        }
+        let event = CGEvent::new_keyboard_event(self.source.as_deref(), code, down);
+        let event = event.as_deref();
+        CGEvent::set_integer_value_field(
+            event,
+            CGEventField::KeyboardEventAutorepeat,
+            repeat.into(),
+        );
+        self.post(event);
+    }
+
+    fn button(&mut self, button: u8, down: bool) {
+        self.buttons.retain(|held| *held != button);
+        if down {
+            self.buttons.push(button);
+            let now = Instant::now();
+            let count = match &self.click {
+                Some(last)
+                    if last.button == button
+                        && now - last.time < MULTI_CLICK_TIME
+                        && (last.position.x - self.position.x).abs() < MULTI_CLICK_DISTANCE
+                        && (last.position.y - self.position.y).abs() < MULTI_CLICK_DISTANCE =>
+                {
+                    last.count + 1
+                }
+                _ => 1,
+            };
+            self.click = Some(Click {
+                button,
+                position: self.position,
+                time: now,
+                count,
+            });
+        }
+        let kind = match (button, down) {
+            (0, true) => CGEventType::LeftMouseDown,
+            (0, false) => CGEventType::LeftMouseUp,
+            (1, true) => CGEventType::RightMouseDown,
+            (1, false) => CGEventType::RightMouseUp,
+            (_, true) => CGEventType::OtherMouseDown,
+            (_, false) => CGEventType::OtherMouseUp,
+        };
+        let count = self.click.as_ref().map_or(1, |click| click.count);
+        self.mouse(kind, button, count);
+    }
+
+    fn mouse(&self, kind: CGEventType, button: u8, clicks: i64) {
+        let event = CGEvent::new_mouse_event(
+            self.source.as_deref(),
+            kind,
+            self.position,
+            CGMouseButton(button.into()),
+        );
+        let event = event.as_deref();
+        CGEvent::set_integer_value_field(event, CGEventField::MouseEventClickState, clicks);
+        self.post(event);
+    }
+
+    fn scroll_step(&mut self) {
+        let [vertical, horizontal] = self.scroll.each_mut().map(|remaining| {
+            let step = (*remaining * SCROLL_STEP).abs().ceil().copysign(*remaining);
+            // 剩餘不到一個像素時直接結束。
+            let step = if remaining.abs() < 1.0 { 0.0 } else { step };
+            *remaining = if step == 0.0 { 0.0 } else { *remaining - step };
+            step as i32
+        });
+        let event = CGEvent::new_scroll_wheel_event2(
+            self.source.as_deref(),
+            CGScrollEventUnit::Pixel,
+            2,
+            vertical,
+            horizontal,
+            0,
+        );
+        let event = event.as_deref();
+        CGEvent::set_integer_value_field(event, CGEventField::ScrollWheelEventIsContinuous, 1);
+        self.post(event);
+    }
+
+    fn post(&self, event: Option<&CGEvent>) {
+        let modifiers = CGEventFlags::MaskCommand
+            | CGEventFlags::MaskShift
+            | CGEventFlags::MaskAlternate
+            | CGEventFlags::MaskControl;
+        // 保留方向鍵等按鍵自帶的旗標，只換掉修飾鍵。
+        let mut flags = CGEvent::flags(event) - modifiers;
+        for code in &self.modifiers {
+            flags |= match *code {
+                keyboard::COMMAND | keyboard::RIGHT_COMMAND => CGEventFlags::MaskCommand,
+                keyboard::SHIFT | keyboard::RIGHT_SHIFT => CGEventFlags::MaskShift,
+                keyboard::OPTION | keyboard::RIGHT_OPTION => CGEventFlags::MaskAlternate,
+                _ => CGEventFlags::MaskControl,
+            };
+        }
+        CGEvent::set_flags(event, flags);
+        CGEvent::post(CGEventTapLocation::HIDEventTap, event);
+    }
+}

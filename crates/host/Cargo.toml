@@ -11,13 +11,13 @@ publish.workspace = true
 anyhow.workspace = true
 nearseat-protocol.workspace = true
 quinn.workspace = true
-rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 tokio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 dispatch2 = "0.3"
 objc2 = "0.6"
+objc2-app-kit = "0.3"
 objc2-core-foundation = "0.3"
 objc2-core-graphics = "0.3"
 objc2-core-media = "0.3"

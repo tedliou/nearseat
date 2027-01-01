@@ -10,3 +10,7 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 quinn.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+ring = "0.17"
+spake2 = "0.4"
+tokio.workspace = true

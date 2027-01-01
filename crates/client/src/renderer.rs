@@ -94,6 +94,12 @@ impl Renderer {
         }
     }
 
+    /// 畫面在視窗裡的位置，還沒有畫面時是 `None`。
+    pub fn picture_area(&self) -> Option<RECT> {
+        let processor = self.processor.as_ref()?;
+        Some(fit(processor.input, self.window))
+    }
+
     pub fn device(&self) -> &ID3D11Device {
         &self.device
     }

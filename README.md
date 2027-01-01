@@ -2,25 +2,38 @@
 
 Nearseat 是區域網路用的遠端桌面，讓 Windows 11 以低延遲操作 Mac。
 
-目前在實驗階段，只能觀看 Mac 的畫面，還不能操作。
+目前在實驗階段，可以觀看並用鍵盤滑鼠操作 Mac。剪貼簿、聲音與自動探索還沒完成。
 
 ## 使用
 
-兩台電腦要在同一個區域網路。先在 Mac 啟動 host，並指定允許連線的 Windows IP 位址：
+兩台電腦要在同一個區域網路。先在 Mac 啟動 host：
 
 ```sh
-nearseat-host --allow 192.168.1.10
+nearseat-host
 ```
 
-第一次執行時，在「系統設定 > 隱私權與安全性 > 螢幕錄製」允許執行它的終端機程式，再重新啟動 host。接著在 Windows 輸入 Mac 的 IP 位址：
+第一次執行時，在「系統設定 > 隱私權與安全性」的「螢幕錄製」與「輔助使用」允許執行它的終端機程式，再重新啟動 host。接著在 Windows 輸入 Mac 的 IP 位址：
 
 ```powershell
 nearseat 192.168.1.20
 ```
 
-`Ctrl + Alt + Enter` 切換全螢幕與視窗。關閉視窗時會印出各階段的延遲。
+第一次連線時，Mac 會顯示 6 位數號碼，在 Windows 輸入後完成配對，之後會直接連線。
 
-目前還沒有配對功能。連線有加密，但 host 只依 IP 位址判斷來源，client 也不會確認 Mac 的身分，所以只適合在信任的網路使用。
+### 按鍵
+
+視窗在前景時，所有按鍵都會送到 Mac，包含 Windows 鍵。
+
+| Windows 鍵盤 | Mac |
+| --- | --- |
+| Ctrl | Command |
+| Windows 鍵 | Control |
+| Alt | Option |
+| Alt + Tab | 切換 App |
+| Caps Lock、Win + Space | 切換輸入法（Mac 的 Control + Space 快速鍵要保持啟用） |
+| Ctrl + Alt + Enter | 切換全螢幕與視窗，不會送到 Mac |
+
+關閉視窗時會印出各階段的延遲。
 
 ## 開發
 
@@ -28,7 +41,7 @@ nearseat 192.168.1.20
 
 | 端 | 系統 | 執行 |
 | --- | --- | --- |
-| host | macOS | `cargo run --release -p nearseat-host -- --allow <Windows 的 IP>` |
+| host | macOS | `cargo run --release -p nearseat-host` |
 | client | Windows 11 | `cargo run --release -p nearseat -- <Mac 的 IP>` |
 
 ## 授權
