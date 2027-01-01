@@ -9,7 +9,7 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW},
+        Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_LWIN, VK_RWIN},
         WindowsAndMessaging::*,
     },
 };
@@ -121,7 +121,9 @@ fn scan_code(event: &KBDLLHOOKSTRUCT) -> u16 {
         let extended = if scan & 0xFF00 == 0 { 0 } else { EXTENDED };
         return scan & 0xFF | extended;
     }
-    let extended = if event.flags.contains(LLKHF_EXTENDED) {
+    // 改鍵工具送出的 Windows 鍵不一定帶有延伸鍵的標記。
+    let windows_key = [VK_LWIN.0, VK_RWIN.0].contains(&(event.vkCode as u16));
+    let extended = if windows_key || event.flags.contains(LLKHF_EXTENDED) {
         EXTENDED
     } else {
         0
