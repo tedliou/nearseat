@@ -21,7 +21,13 @@ use anyhow::{Result, bail};
 use quinn::{Connection, RecvStream, SendStream};
 
 pub const PORT: u16 = 47800;
-pub const ALPN: &[u8] = b"nearseat/3";
+pub const ALPN: &[u8] = b"nearseat/4";
+/// 聲音固定是 48 kHz、16 位元的雙聲道，不壓縮。約 1.5 Mbps，區域網路不需要以延遲換取頻寬。
+pub const AUDIO_RATE: u32 = 48_000;
+pub const AUDIO_CHANNELS: u16 = 2;
+/// 同一時間點左右聲道的取樣。
+pub type AudioFrame = [i16; AUDIO_CHANNELS as usize];
+
 /// 在區域網路公告的 DNS-SD 服務類型。
 pub const SERVICE_TYPE: &str = "_nearseat._udp";
 /// 服務的 TXT 紀錄裡，[`identity::Fingerprint::short_id`] 的鍵。
@@ -40,6 +46,8 @@ pub enum Channel {
     Frame,
     /// 一份新的 [`clipboard::Content`]，雙方都會送出。
     Clipboard,
+    /// host 送出的連續 [`AudioFrame`]，小端序。沒有聲音時不送出資料。
+    Audio,
 }
 
 impl Channel {
@@ -58,6 +66,7 @@ impl Channel {
             1 => Self::Cursor,
             2 => Self::Frame,
             3 => Self::Clipboard,
+            4 => Self::Audio,
             other => bail!("不認得的 stream 類型 {other}"),
         };
         Ok((channel, stream))

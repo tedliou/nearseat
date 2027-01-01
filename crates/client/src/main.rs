@@ -5,6 +5,7 @@
 compile_error!("nearseat 只能在 Windows 編譯");
 
 mod app;
+mod audio;
 mod clipboard;
 mod cursor;
 mod decoder;

@@ -43,6 +43,7 @@ use windows::{
 };
 
 use crate::{
+    audio::Audio,
     clipboard::Clipboard,
     discovery::{self, Mac},
     format::last_connected,
@@ -143,6 +144,7 @@ pub enum Action {
     Maximize,
     Close,
     ToggleFullscreen,
+    ToggleSound,
     Disconnect,
     ChooseOther,
     Connect(usize),
@@ -170,6 +172,7 @@ struct App {
     mailbox: Mailbox,
     messages: Receiver<Message>,
     clipboard: Clipboard,
+    audio: Audio,
     outbox: Arc<Outbox>,
     video: Video,
     screen: Screen,
@@ -218,6 +221,8 @@ pub fn run(address: Option<IpAddr>, limit: Option<Duration>) -> Result<()> {
     let outbox = Arc::new(Outbox::default());
     let (clipboard, clipboard_thread) = Clipboard::start(outbox.clone(), runtime.handle().clone())?;
 
+    let (audio, audio_thread) = Audio::start();
+
     let window = create_window()?;
     let (sender, messages) = mpsc::channel();
     let mailbox = Mailbox {
@@ -238,6 +243,7 @@ pub fn run(address: Option<IpAddr>, limit: Option<Duration>) -> Result<()> {
         mailbox: mailbox.clone(),
         messages,
         clipboard: clipboard.clone(),
+        audio,
         outbox,
         video,
         screen: Screen::Picker { notice: None },
@@ -291,6 +297,9 @@ pub fn run(address: Option<IpAddr>, limit: Option<Duration>) -> Result<()> {
     runtime.block_on(async {
         let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
     });
+    // 網路工作也持有聲音的控制端，要先結束才能等待執行緒。
+    drop(runtime);
+    audio_thread.join().expect("聲音執行緒異常結束");
     failure.map_or(Ok(()), Err)
 }
 
@@ -332,6 +341,7 @@ impl App {
         let (endpoint, identity) = (self.endpoint.clone(), self.identity.clone());
         let (mailbox, video) = (self.mailbox.clone(), self.video.events.clone());
         let (clipboard, outbox) = (self.clipboard.clone(), self.outbox.clone());
+        let audio = self.audio.clone();
         let task = self.runtime.spawn(async move {
             let ask_pin = |name: &str| {
                 let (reply, pin) = oneshot::channel();
@@ -367,6 +377,7 @@ impl App {
                         inputs: typed,
                         copies: copied,
                         clipboard,
+                        audio,
                         outbox,
                     };
                     let transfers = mailbox.clone();
@@ -790,6 +801,10 @@ impl App {
             },
             Action::Close => self.close(),
             Action::ToggleFullscreen => self.toggle_fullscreen(),
+            Action::ToggleSound => {
+                self.audio.toggle_muted();
+                self.repaint();
+            }
             Action::Disconnect | Action::ChooseOther | Action::CancelPairing => {
                 self.show_picker(None);
             }
@@ -891,6 +906,7 @@ impl App {
         }
         let size = client_size(self.window);
         let zoomed = unsafe { IsZoomed(self.window).as_bool() };
+        let muted = self.audio.is_muted();
         let notice_height = match &self.screen {
             Screen::Picker { notice } => self.notice_height(notice.as_deref()),
             _ => 0.0,
@@ -900,7 +916,7 @@ impl App {
                 .paint(dc, size, self.scale(), self.pointer, self.focus, |canvas| {
                     match &self.screen {
                         Screen::Session { name, latency, .. } => {
-                            return draw_session_bar(canvas, name, *latency, zoomed);
+                            return draw_session_bar(canvas, name, *latency, muted, zoomed);
                         }
                         Screen::Connecting => {
                             let name = self.target.as_ref().map_or("", |target| &target.name);

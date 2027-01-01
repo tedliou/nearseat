@@ -3,7 +3,7 @@ use std::sync::mpsc;
 use anyhow::{Context, Result, anyhow};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use nearseat_protocol::now_ns;
+use nearseat_protocol::{AUDIO_CHANNELS, AUDIO_RATE, now_ns};
 use objc2::{
     AnyThread, DefinedClass, define_class, msg_send, rc::Retained, runtime::ProtocolObject,
 };
@@ -17,11 +17,15 @@ use objc2_screen_capture_kit::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::encoder::{EncodedFrame, Encoder, InFlight};
+use crate::{
+    audio,
+    encoder::{EncodedFrame, Encoder, InFlight},
+};
 
 struct Ivars {
     encoder: Encoder,
     frames: UnboundedSender<Result<EncodedFrame>>,
+    sounds: UnboundedSender<Vec<u8>>,
 }
 
 define_class!(
@@ -38,8 +42,14 @@ define_class!(
             &self,
             _stream: &SCStream,
             sample: &CMSampleBuffer,
-            _type: SCStreamOutputType,
+            kind: SCStreamOutputType,
         ) {
+            if kind == SCStreamOutputType::Audio {
+                if let Some(sound) = audio::read(sample) {
+                    let _ = self.ivars().sounds.send(sound);
+                }
+                return;
+            }
             let captured_ns = now_ns();
             // 畫面沒有變動時也會收到通知，但不含影像。
             if let Some(image) = unsafe { sample.image_buffer() } {
@@ -59,8 +69,16 @@ define_class!(
 );
 
 impl Output {
-    fn new(encoder: Encoder, frames: UnboundedSender<Result<EncodedFrame>>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(Ivars { encoder, frames });
+    fn new(
+        encoder: Encoder,
+        frames: UnboundedSender<Result<EncodedFrame>>,
+        sounds: UnboundedSender<Vec<u8>>,
+    ) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(Ivars {
+            encoder,
+            frames,
+            sounds,
+        });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -70,7 +88,7 @@ pub struct Capture {
     stream: Retained<SCStream>,
     // SCStream 不會持有接收畫面的物件，提早釋放時擷取會中斷。
     _output: Retained<Output>,
-    _queue: DispatchRetained<DispatchQueue>,
+    _queues: [DispatchRetained<DispatchQueue>; 2],
 }
 
 // SCStream 的方法可以從任何執行緒呼叫。
@@ -81,6 +99,7 @@ impl Capture {
     pub fn start(
         bitrate: u32,
         frames: UnboundedSender<Result<EncodedFrame>>,
+        sounds: UnboundedSender<Vec<u8>>,
         in_flight: InFlight,
     ) -> Result<Self> {
         unsafe {
@@ -109,6 +128,9 @@ impl Capture {
             config.setQueueDepth(5);
             // 游標由 Windows 繪製，移動時不必等待影像往返。
             config.setShowsCursor(false);
+            config.setCapturesAudio(true);
+            config.setSampleRate(AUDIO_RATE as isize);
+            config.setChannelCount(isize::from(AUDIO_CHANNELS as i16));
 
             let encoder = Encoder::new(
                 width as i32,
@@ -117,7 +139,7 @@ impl Capture {
                 frames.clone(),
                 in_flight,
             )?;
-            let output = Output::new(encoder, frames);
+            let output = Output::new(encoder, frames, sounds);
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
                 &filter,
@@ -133,6 +155,16 @@ impl Capture {
                 )
                 .map_err(|error| anyhow!("無法接收畫面：{}", error.localizedDescription()))?;
 
+            // 聲音使用另一個佇列，不會被影像編碼延誤。
+            let audio_queue = DispatchQueue::new("nearseat.audio", DispatchQueueAttr::SERIAL);
+            stream
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    ProtocolObject::from_ref(&*output),
+                    SCStreamOutputType::Audio,
+                    Some(&audio_queue),
+                )
+                .map_err(|error| anyhow!("無法接收聲音：{}", error.localizedDescription()))?;
+
             let (done, started) = mpsc::channel();
             stream.startCaptureWithCompletionHandler(Some(&RcBlock::new(
                 move |error: *mut NSError| {
@@ -144,7 +176,7 @@ impl Capture {
             Ok(Self {
                 stream,
                 _output: output,
-                _queue: queue,
+                _queues: [queue, audio_queue],
             })
         }
     }

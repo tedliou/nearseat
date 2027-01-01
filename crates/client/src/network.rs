@@ -7,7 +7,8 @@ use std::{
 
 use anyhow::{Context, Error, Result, bail, ensure};
 use nearseat_protocol::{
-    Channel, CursorHeader, FrameHeader, Input, MAX_CURSOR_SIZE, MAX_FRAME_BYTES, Ping, Pong,
+    AudioFrame, Channel, CursorHeader, FrameHeader, Input, MAX_CURSOR_SIZE, MAX_FRAME_BYTES, Ping,
+    Pong,
     clipboard::{Content, Outbox, Progress},
     handshake::{self, Hello, Welcome, display_name},
     identity::{Fingerprint, Identity, Peer},
@@ -21,7 +22,7 @@ use tokio::{
     task, time,
 };
 
-use crate::{clipboard::Clipboard, video::Event};
+use crate::{audio::Audio, clipboard::Clipboard, video::Event};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const PING_INTERVAL: Duration = Duration::from_millis(200);
@@ -80,6 +81,7 @@ pub struct Local {
     pub inputs: UnboundedReceiver<Input>,
     pub copies: UnboundedReceiver<Content>,
     pub clipboard: Clipboard,
+    pub audio: Audio,
     pub outbox: Arc<Outbox>,
 }
 
@@ -166,7 +168,7 @@ impl Link {
     ) -> Error {
         let connection = self.connection.clone();
         let error = tokio::select! {
-            error = receive(&connection, &local.video, &local.clipboard) => error,
+            error = receive(&connection, &local.video, &local.clipboard, &local.audio) => error,
             error = send_copies(&connection, local.copies) => error,
             error = local.outbox.serve(connection.clone(), progress) => error,
             error = measure_clock(&mut self.send, &mut self.recv, &local.video) => error,
@@ -190,6 +192,7 @@ async fn receive(
     connection: &Connection,
     video: &Sender<Event>,
     clipboard: &Clipboard,
+    audio: &Audio,
 ) -> Result<()> {
     loop {
         let (channel, mut stream) = Channel::accept(connection).await?;
@@ -207,6 +210,10 @@ async fn receive(
                         Err(error) => eprintln!("無法接收剪貼簿：{error:#}"),
                     }
                 });
+                continue;
+            }
+            Channel::Audio => {
+                task::spawn(receive_audio(stream, audio.clone()));
                 continue;
             }
             Channel::Input => bail!("host 不應該送出輸入"),
@@ -230,6 +237,21 @@ async fn receive_cursors(mut stream: RecvStream, video: Sender<Event>) -> Result
         stream.read_exact(&mut pixels).await?;
         video.send(Event::Cursor(Cursor { header, pixels }))?;
     }
+}
+
+async fn receive_audio(mut stream: RecvStream, audio: Audio) -> Result<()> {
+    const FRAME_BYTES: usize = size_of::<AudioFrame>();
+    let mut pending = Vec::new();
+    while let Some(chunk) = stream.read_chunk(64 * 1024, true).await? {
+        pending.extend_from_slice(&chunk.bytes);
+        let (frames, rest) = pending.as_chunks::<FRAME_BYTES>();
+        let frames = frames
+            .iter()
+            .map(|[a, b, c, d]| [i16::from_le_bytes([*a, *b]), i16::from_le_bytes([*c, *d])]);
+        audio.play(frames.collect());
+        pending.drain(..pending.len() - rest.len());
+    }
+    Ok(())
 }
 
 async fn send_copies(

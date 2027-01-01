@@ -28,6 +28,7 @@ pub fn draw_session_bar(
     canvas: &mut Canvas<Action>,
     name: &str,
     latency: Option<f64>,
+    muted: bool,
     zoomed: bool,
 ) -> Result<()> {
     let width = canvas.width;
@@ -57,6 +58,9 @@ pub fn draw_session_bar(
     let separator = width - 46.0 * 3.0 - 7.0;
     let disconnect = Area::new(separator - 7.0 - 88.0, 0.0, 88.0, TITLE_BAR);
     let fullscreen = Area::new(disconnect.x - 46.0, 0.0, 46.0, TITLE_BAR);
+    let sound = Area::new(fullscreen.x - 46.0, 0.0, 46.0, TITLE_BAR);
+    let sound_icon = if muted { icon::MUTED } else { icon::SOUND };
+    canvas.icon_button(sound_icon, sound, ui::LINE, Action::ToggleSound)?;
     canvas.icon_button(
         icon::FULL_SCREEN,
         fullscreen,
