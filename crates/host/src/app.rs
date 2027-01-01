@@ -30,7 +30,7 @@ use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
 use crate::{
     advertise::computer_name,
-    permissions::Permission,
+    permissions::{self, Granted, Permission},
     server::{Event, Host},
     views::{self, Target},
 };
@@ -60,7 +60,7 @@ struct Ivars {
 struct PermissionWindow {
     window: Retained<NSWindow>,
     /// 上次顯示的狀態，改變時才重新繪製。
-    granted: [bool; 2],
+    granted: Granted,
 }
 
 define_class!(
@@ -101,9 +101,12 @@ define_class!(
 
         #[unsafe(method(tick:))]
         fn tick(&self, _timer: &NSTimer) {
-            self.refresh_permissions();
             let ticks = self.ivars().ticks.get() + 1;
             self.ivars().ticks.set(ticks);
+            // 每次查詢都要啟動一個程序，不必太頻繁。
+            if ticks.is_multiple_of(2) {
+                self.refresh_permissions();
+            }
             if ticks.is_multiple_of(RETRY_SECONDS)
                 && let Err(error) = self.ivars().host.retry_advertisement()
             {
@@ -259,10 +262,7 @@ impl App {
         if !paused {
             self.report(host.set_allowed(true));
         }
-        if !Permission::ALL
-            .iter()
-            .all(|permission| permission.is_granted())
-        {
+        if permissions::granted() != [true; 3] {
             self.open_permissions();
         }
     }
@@ -326,10 +326,7 @@ impl App {
                 sel!(disconnect:),
             )));
         }
-        if !Permission::ALL
-            .iter()
-            .all(|permission| permission.is_granted())
-        {
+        if permissions::granted() != [true; 3] {
             let action = sel!(showPermissions:);
             rows.push(into_view(views::button(
                 mtm,
@@ -409,7 +406,7 @@ impl App {
     }
 
     fn open_permissions(&self) {
-        let granted = Permission::ALL.map(Permission::is_granted);
+        let granted = permissions::granted();
         let content = self.permission_content(granted);
         let window = self.window(&content);
         let shown = PermissionWindow { window, granted };
@@ -418,34 +415,58 @@ impl App {
         }
     }
 
-    /// 使用者在系統設定允許後，更新視窗。全部允許時關閉。
+    /// 使用者在系統設定允許後，更新視窗。全部允許時重新打開 Nearseat。
     fn refresh_permissions(&self) {
         let mut shown = self.ivars().permissions.borrow_mut();
         let Some(current) = shown.as_mut() else {
             return;
         };
-        let granted = Permission::ALL.map(Permission::is_granted);
-        if granted == current.granted {
+        if !current.window.isVisible() {
+            *shown = None;
             return;
         }
-        current.granted = granted;
-        if granted == [true; 2] {
+        let granted = match permissions::latest() {
+            Ok(granted) => granted,
+            Err(error) => return eprintln!("{error:#}"),
+        };
+        if granted == [true; 3] {
             current.window.close();
             *shown = None;
-        } else {
+            drop(shown);
+            // 執行中的程序還是舊的狀態時，要重新打開才會生效。
+            if permissions::granted() != [true; 3] {
+                self.reopen();
+            }
+        } else if granted != current.granted {
+            current.granted = granted;
             let content = self.permission_content(granted);
             current.window.setContentView(Some(&content));
         }
     }
 
-    fn permission_content(&self, granted: [bool; 2]) -> Retained<objc2_app_kit::NSStackView> {
+    fn reopen(&self) {
+        match permissions::reopen() {
+            Ok(()) => NSApplication::sharedApplication(self.mtm()).terminate(None),
+            Err(error) => self.report(Err(error)),
+        }
+    }
+
+    fn permission_content(&self, granted: Granted) -> Retained<objc2_app_kit::NSStackView> {
         let mtm = self.mtm();
         let mut rows = vec![
             into_view(views::title(mtm, "允許 Nearseat 操作這台 Mac", 28.0)),
-            into_view(views::secondary(mtm, "需要在「系統設定」打開兩個權限。")),
+            into_view(views::secondary(mtm, "在「系統設定」打開下面的權限。")),
+            into_view(views::secondary(
+                mtm,
+                "如果 macOS 詢問是否接受傳入的網路連線，請選「允許」。",
+            )),
         ];
         let mut stretched = Vec::new();
         for (index, (permission, granted)) in Permission::ALL.iter().zip(granted).enumerate() {
+            // 「區域網路」通常在第一次詢問時就已經允許，只有被拒絕時才需要處理。
+            if *permission == Permission::LocalNetwork && granted {
+                continue;
+            }
             let line = into_view(views::separator(mtm));
             let text = views::column(
                 mtm,

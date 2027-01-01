@@ -39,6 +39,7 @@ fn main() -> Result<()> {
                 println!("nearseat-host {VERSION}");
                 return Ok(());
             }
+            permissions::CHECK_ARGUMENT => return permissions::print(),
             "--help" => {
                 println!("{USAGE}");
                 return Ok(());
