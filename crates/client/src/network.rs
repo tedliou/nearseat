@@ -1,25 +1,32 @@
 use std::{
-    io::{self, Write},
+    fmt,
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, mpsc::Sender},
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Error, Result, bail, ensure};
 use nearseat_protocol::{
     Channel, CursorHeader, FrameHeader, Input, MAX_CURSOR_SIZE, MAX_FRAME_BYTES, Ping, Pong,
-    clipboard::{Content, Outbox},
-    identity::{Fingerprint, Identity},
+    clipboard::{Content, Outbox, Progress},
+    handshake::{self, Hello, Welcome, display_name},
+    identity::{Fingerprint, Identity, Peer},
     now_ns,
     pairing::{self, Peers},
     tls,
 };
-use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
-use tokio::{sync::mpsc::UnboundedReceiver, task, time};
+use quinn::{Connection, ConnectionError, Endpoint, RecvStream, SendStream, TransportErrorCode};
+use tokio::{
+    sync::{mpsc::UnboundedReceiver, oneshot},
+    task, time,
+};
 
-use crate::{clipboard::Clipboard, window::Event};
+use crate::{clipboard::Clipboard, video::Event};
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const PING_INTERVAL: Duration = Duration::from_millis(200);
+/// TLS 的 `no_application_protocol`，兩端的協定版本不同時出現。
+const WRONG_PROTOCOL: u8 = 120;
 
 pub struct Frame {
     pub header: FrameHeader,
@@ -33,49 +40,100 @@ pub struct Cursor {
     pub pixels: Vec<u8>,
 }
 
-/// 已確認身分的連線。
+/// Mac 主動結束連線，內容是可以直接顯示的原因。重新連線也不會成功。
+#[derive(Debug)]
+pub struct Rejected(pub String);
+
+impl fmt::Display for Rejected {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
+pub fn endpoint(identity: &Identity) -> Result<Endpoint> {
+    let mut endpoint = Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into())?;
+    endpoint.set_default_client_config(tls::client_config(identity)?);
+    Ok(endpoint)
+}
+
+/// 已確認身分的連線，捨棄時關閉。
 pub struct Link {
-    endpoint: Endpoint,
     connection: Connection,
     send: SendStream,
     recv: RecvStream,
+    /// Mac 的名稱。
+    pub name: String,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        // Mac 收到後會立刻停止擷取，不必等逾時。
+        self.connection.close(0u8.into(), b"");
+    }
+}
+
+/// 一條連線使用的本機資源。
+pub struct Local {
+    pub video: Sender<Event>,
+    pub inputs: UnboundedReceiver<Input>,
+    pub copies: UnboundedReceiver<Content>,
+    pub clipboard: Clipboard,
+    pub outbox: Arc<Outbox>,
 }
 
 impl Link {
-    /// 連線到 Mac。第一次連線時會要求輸入 Mac 顯示的號碼。
-    pub async fn open(host: SocketAddr) -> Result<Self> {
-        let identity = Identity::load()?;
-        let endpoint = Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into())?;
-        let connection = endpoint
-            .connect_with(tls::client_config(&identity)?, host, "nearseat")?
+    /// 連線到 Mac。還沒配對時以 `ask_pin` 要求使用者輸入 Mac 顯示的號碼。
+    pub async fn open(
+        endpoint: &Endpoint,
+        identity: &Identity,
+        address: SocketAddr,
+        ask_pin: impl FnOnce(&str) -> oneshot::Receiver<String>,
+    ) -> Result<Self> {
+        let connecting = endpoint.connect(address, "nearseat")?;
+        let connection = time::timeout(CONNECT_TIMEOUT, connecting)
             .await
-            .with_context(|| format!("連不上 {host}"))?;
+            .context("對方沒有回應")?
+            .map_err(explain_failure)?;
         let (send, recv) = connection.open_bi().await?;
         let mut link = Self {
-            endpoint,
             connection,
             send,
             recv,
+            name: String::new(),
         };
-        match link.authorize(&identity).await {
-            Ok(()) => Ok(link),
+        match link.authorize(identity, ask_pin).await {
+            Ok(fingerprint) => {
+                let peer = Peer::connected(fingerprint, link.name.clone(), Some(address.ip()));
+                identity.remember(peer)?;
+                Ok(link)
+            }
             Err(error) => Err(link.explain(error).await),
         }
     }
 
-    async fn authorize(&mut self, identity: &Identity) -> Result<()> {
+    async fn authorize(
+        &mut self,
+        identity: &Identity,
+        ask_pin: impl FnOnce(&str) -> oneshot::Receiver<String>,
+    ) -> Result<Fingerprint> {
         let host = Fingerprint::of_peer(&self.connection)?;
         let known = identity.is_paired(host);
-        self.send.write_all(&[known.into()]).await?;
-        let mut paired = [0];
-        self.recv.read_exact(&mut paired).await?;
-        if paired == [1] {
+        let hello = Hello {
+            name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),
+            knows_host: known,
+        };
+        handshake::write(&mut self.send, &hello).await?;
+        let welcome: Welcome = handshake::read(&mut self.recv).await?;
+        self.name = display_name(&welcome.name);
+        if welcome.paired {
             // 沒有配對過的 Mac 不能自行宣稱已經配對。
             ensure!(known, "對方不是已配對的 Mac");
-            return Ok(());
+            return Ok(host);
         }
         let pin = tokio::select! {
-            pin = task::spawn_blocking(ask_pin) => pin??,
+            pin = ask_pin(&self.name) => pin.context("已取消配對")?,
             error = self.connection.closed() => return Err(error.into()),
         };
         let peers = Peers {
@@ -83,74 +141,62 @@ impl Link {
             client: identity.fingerprint(),
         };
         if !pairing::request(&mut self.send, &mut self.recv, &pin, peers).await? {
-            bail!("號碼不正確");
+            bail!(Rejected(pairing::WRONG_PIN.into()));
         }
-        identity.add_paired(host)
+        Ok(host)
     }
 
     /// host 關閉連線時會附上原因，比讀寫失敗的訊息更有幫助。
-    async fn explain(&self, error: anyhow::Error) -> anyhow::Error {
+    async fn explain(&self, error: Error) -> Error {
         // stream 可能比關閉訊息早一點結束。
         let closed = time::timeout(Duration::from_millis(500), self.connection.closed());
         match closed.await {
-            Ok(quinn::ConnectionError::ApplicationClosed(close)) => {
-                anyhow::anyhow!("{}", String::from_utf8_lossy(&close.reason))
+            Ok(ConnectionError::ApplicationClosed(close)) if !close.reason.is_empty() => {
+                Rejected(String::from_utf8_lossy(&close.reason).into_owned()).into()
             }
             _ => error,
         }
     }
 
-    /// 接收影像並送出輸入，直到連線中斷或 `inputs` 的傳送端都捨棄。
+    /// 接收影像並送出輸入，直到連線中斷。
     pub async fn run(
         mut self,
-        events: Sender<Event>,
-        inputs: UnboundedReceiver<Input>,
-        copies: UnboundedReceiver<Content>,
-        clipboard: Clipboard,
-        outbox: Arc<Outbox>,
-    ) {
-        let progress = {
-            let events = events.clone();
-            move |progress| {
-                let _ = events.send(Event::Transfer(progress));
-            }
+        local: Local,
+        progress: impl Fn(Progress) + Clone + Send + Sync + 'static,
+    ) -> Error {
+        let connection = self.connection.clone();
+        let error = tokio::select! {
+            error = receive(&connection, &local.video, &local.clipboard) => error,
+            error = send_copies(&connection, local.copies) => error,
+            error = local.outbox.serve(connection.clone(), progress) => error,
+            error = measure_clock(&mut self.send, &mut self.recv, &local.video) => error,
+            error = send_inputs(&connection, local.inputs) => error,
         };
-        let result = tokio::select! {
-            result = receive(&self.connection, &events, &clipboard) => result,
-            result = send_copies(&self.connection, copies) => result,
-            result = outbox.serve(self.connection.clone(), progress) => result,
-            result = measure_clock(&mut self.send, &mut self.recv, &events) => result,
-            result = send_inputs(&self.connection, inputs) => result,
-        };
-        if let Err(error) = result {
-            let _ = events.send(Event::Disconnected(self.explain(error).await));
-        }
-        self.connection.close(VarInt::from_u32(0), b"");
-        // 等關閉訊息送出，Mac 才會立刻停止擷取。
-        let _ = time::timeout(Duration::from_secs(1), self.endpoint.wait_idle()).await;
+        let error = error.err().unwrap_or_else(|| Error::msg("連線已結束"));
+        self.explain(error).await
     }
 }
 
-fn ask_pin() -> Result<String> {
-    print!("輸入 Mac 顯示的 6 位數號碼：");
-    io::stdout().flush()?;
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
-    line.retain(|character| character.is_ascii_digit());
-    Ok(line)
+fn explain_failure(error: ConnectionError) -> Error {
+    if let ConnectionError::ConnectionClosed(close) = &error
+        && close.error_code == TransportErrorCode::crypto(WRONG_PROTOCOL)
+    {
+        return Rejected("兩台電腦的 Nearseat 版本不同，請都更新到最新版。".into()).into();
+    }
+    error.into()
 }
 
 async fn receive(
     connection: &Connection,
-    events: &Sender<Event>,
+    video: &Sender<Event>,
     clipboard: &Clipboard,
 ) -> Result<()> {
     loop {
-        let (channel, mut stream) = Channel::accept(connection).await.context("連線中斷")?;
+        let (channel, mut stream) = Channel::accept(connection).await?;
         match channel {
             Channel::Frame => {}
             Channel::Cursor => {
-                task::spawn(receive_cursors(stream, events.clone()));
+                task::spawn(receive_cursors(stream, video.clone()));
                 continue;
             }
             Channel::Clipboard => {
@@ -168,7 +214,7 @@ async fn receive(
         let header = FrameHeader::read(&mut stream).await?;
         let data = stream.read_to_end(MAX_FRAME_BYTES).await?;
         let received_ns = now_ns();
-        events.send(Event::Frame(Frame {
+        video.send(Event::Frame(Frame {
             header,
             received_ns,
             data,
@@ -176,13 +222,13 @@ async fn receive(
     }
 }
 
-async fn receive_cursors(mut stream: RecvStream, events: Sender<Event>) -> Result<()> {
+async fn receive_cursors(mut stream: RecvStream, video: Sender<Event>) -> Result<()> {
     loop {
         let header = CursorHeader::read(&mut stream).await?;
         ensure!(header.width <= MAX_CURSOR_SIZE && header.height <= MAX_CURSOR_SIZE);
         let mut pixels = vec![0; (header.width * header.height * 4) as usize];
         stream.read_exact(&mut pixels).await?;
-        events.send(Event::Cursor(Cursor { header, pixels }))?;
+        video.send(Event::Cursor(Cursor { header, pixels }))?;
     }
 }
 
@@ -199,7 +245,7 @@ async fn send_copies(
 async fn measure_clock(
     send: &mut SendStream,
     recv: &mut RecvStream,
-    events: &Sender<Event>,
+    video: &Sender<Event>,
 ) -> Result<()> {
     let mut interval = time::interval(PING_INTERVAL);
     loop {
@@ -207,7 +253,7 @@ async fn measure_clock(
         let client_ns = now_ns();
         Ping { client_ns }.write(send).await?;
         let pong = Pong::read(recv).await?;
-        events.send(Event::Clock {
+        video.send(Event::Clock {
             pong,
             received_ns: now_ns(),
         })?;

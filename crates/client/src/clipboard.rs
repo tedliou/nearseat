@@ -48,6 +48,10 @@ const PRIVATE_FORMATS: [PCWSTR; 2] = [
 ];
 
 enum Command {
+    /// 開始新的連線，之後送出的內容交給這個傳送端。
+    Attach(UnboundedSender<Content>),
+    /// 連線結束。
+    Detach,
     /// 視窗取得焦點，送出改變過的內容。
     Send,
     Write(Content, Connection),
@@ -62,11 +66,7 @@ pub struct Clipboard {
 }
 
 impl Clipboard {
-    pub fn start(
-        outbox: Arc<Outbox>,
-        copies: UnboundedSender<Content>,
-        runtime: Handle,
-    ) -> Result<(Self, JoinHandle<()>)> {
+    pub fn start(outbox: Arc<Outbox>, runtime: Handle) -> Result<(Self, JoinHandle<()>)> {
         let (commands, received) = mpsc::channel();
         let (ready, window) = mpsc::channel();
         let thread = thread::spawn(move || {
@@ -74,7 +74,7 @@ impl Clipboard {
                 window: HWND::default(),
                 commands: received,
                 outbox,
-                copies,
+                copies: None,
                 runtime,
                 seen: 0,
                 offered: None,
@@ -84,6 +84,14 @@ impl Clipboard {
         });
         let window = window.recv().context("剪貼簿執行緒沒有啟動")??;
         Ok((Self { commands, window }, thread))
+    }
+
+    pub fn attach(&self, copies: UnboundedSender<Content>) {
+        self.command(Command::Attach(copies));
+    }
+
+    pub fn detach(&self) {
+        self.command(Command::Detach);
     }
 
     pub fn send(&self) {
@@ -113,7 +121,7 @@ struct Worker {
     window: HWND,
     commands: Receiver<Command>,
     outbox: Arc<Outbox>,
-    copies: UnboundedSender<Content>,
+    copies: Option<UnboundedSender<Content>>,
     runtime: Handle,
     /// 最近一次送出或寫入時的剪貼簿編號。
     seen: u32,
@@ -200,7 +208,11 @@ extern "system" fn window_procedure(
 impl Worker {
     fn handle(&mut self, command: Command) -> Result<()> {
         match command {
+            Command::Attach(copies) => self.copies = Some(copies),
             Command::Send => {
+                let Some(copies) = self.copies.clone() else {
+                    return Ok(());
+                };
                 let sequence = unsafe { GetClipboardSequenceNumber() };
                 if sequence == self.seen {
                     return Ok(());
@@ -208,7 +220,7 @@ impl Worker {
                 self.seen = sequence;
                 self.outbox.clear();
                 if let Some(content) = self.read(sequence)? {
-                    let _ = self.copies.send(content);
+                    let _ = copies.send(content);
                 }
             }
             Command::Write(content, connection) => {
@@ -217,13 +229,20 @@ impl Worker {
                 self.seen = unsafe { GetClipboardSequenceNumber() };
             }
             Command::Quit => {
-                // 連線結束後無法再提供檔案，所以從剪貼簿移除。文字與圖片會留著。
-                // 編號改變表示剪貼簿已經是其他內容，不能清除。
-                if self.offered == Some(unsafe { GetClipboardSequenceNumber() }) {
-                    unsafe { OleSetClipboard(None)? };
-                }
+                self.detach()?;
                 unsafe { PostQuitMessage(0) };
             }
+            Command::Detach => self.detach()?,
+        }
+        Ok(())
+    }
+
+    fn detach(&mut self) -> Result<()> {
+        self.copies = None;
+        // 無法再提供還沒貼上的檔案，所以從剪貼簿移除。文字與圖片會留著。
+        // 編號改變表示剪貼簿已經是其他內容，不能清除。
+        if self.offered.take() == Some(unsafe { GetClipboardSequenceNumber() }) {
+            unsafe { OleSetClipboard(None)? };
         }
         Ok(())
     }
@@ -246,11 +265,7 @@ impl Worker {
             )));
         }
         if has(CF_UNICODETEXT.0.into()) {
-            let bytes = opened.data(CF_UNICODETEXT.0.into())?;
-            let (units, _) = bytes.as_chunks::<2>();
-            let units = units.iter().map(|unit| u16::from_le_bytes(*unit));
-            let units: Vec<u16> = units.take_while(|unit| *unit != 0).collect();
-            let text = String::from_utf16_lossy(&units).replace("\r\n", "\n");
+            let text = opened.text()?;
             ensure!(text.len() <= MAX_INLINE_BYTES, "文字太長，沒有傳到 Mac");
             return Ok(Some(Content::Text(text)));
         }
@@ -290,6 +305,11 @@ impl Worker {
     }
 }
 
+/// 讀取目前的文字，用來貼到連線與配對畫面。
+pub fn read_text(window: HWND) -> Result<String> {
+    Opened::new(window)?.text()
+}
+
 /// 開啟中的剪貼簿，捨棄時關閉。
 struct Opened;
 
@@ -318,6 +338,14 @@ impl Opened {
             let _ = GlobalUnlock(memory);
             Ok(data)
         }
+    }
+
+    fn text(&self) -> Result<String> {
+        let bytes = self.data(CF_UNICODETEXT.0.into())?;
+        let (units, _) = bytes.as_chunks::<2>();
+        let units = units.iter().map(|unit| u16::from_le_bytes(*unit));
+        let units: Vec<u16> = units.take_while(|unit| *unit != 0).collect();
+        Ok(String::from_utf16_lossy(&units).replace("\r\n", "\n"))
     }
 
     fn paths(&self) -> Result<Vec<PathBuf>> {

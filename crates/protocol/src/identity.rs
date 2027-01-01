@@ -3,8 +3,10 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Write},
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
@@ -54,7 +56,22 @@ pub struct Peer {
     pub fingerprint: Fingerprint,
     pub name: String,
     /// 最近一次連線成功的位址，只有 client 會記錄。
-    pub address: Option<String>,
+    pub address: Option<IpAddr>,
+    /// 最近一次連線的時間，從 1970 年起的秒數。
+    pub connected_at: u64,
+}
+
+impl Peer {
+    /// 剛連線成功的電腦。
+    pub fn connected(fingerprint: Fingerprint, name: String, address: Option<IpAddr>) -> Self {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        Self {
+            fingerprint,
+            name,
+            address,
+            connected_at: now.map_or(0, |now| now.as_secs()),
+        }
+    }
 }
 
 /// 本機的憑證與已配對的電腦，存放在使用者的應用程式資料夾。

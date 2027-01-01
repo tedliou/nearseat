@@ -209,11 +209,8 @@ impl Host {
         let hello: Hello = timeout(GREETING_TIMEOUT, handshake::read(recv))
             .await
             .context("對方沒有回應")??;
-        let peer = Peer {
-            fingerprint: Fingerprint::of_peer(connection)?,
-            name: display_name(&hello.name),
-            address: None,
-        };
+        let fingerprint = Fingerprint::of_peer(connection)?;
+        let peer = Peer::connected(fingerprint, display_name(&hello.name), None);
         let paired = hello.knows_host && self.identity.is_paired(peer.fingerprint);
         let welcome = Welcome {
             name: self.name.clone(),
