@@ -113,13 +113,13 @@ async fn receive(
 async fn download(connection: &Connection, list: &FileList) -> Result<Vec<PathBuf>> {
     let home = std::env::var_os("HOME").context("沒有設定 HOME")?;
     let cache = PathBuf::from(home).join("Library/Caches/Nearseat/Clipboard");
-    // 前一次的檔案已經貼上或不再需要。貼上時 Finder 會另外複製一份。
-    if let Err(error) = fs::remove_dir_all(&cache)
+    let folder = cache.join(list.id.to_string());
+    // 同一份清單先前可能下載到一半。其他資料夾可能還在剪貼簿上，寫入新的內容後才清除。
+    if let Err(error) = fs::remove_dir_all(&folder)
         && error.kind() != std::io::ErrorKind::NotFound
     {
         return Err(error).context("無法清除先前的檔案");
     }
-    let folder = cache.join(list.id.to_string());
     fs::create_dir_all(&folder)?;
     let mut top_level = Vec::new();
     for (index, entry) in list.entries.iter().enumerate() {
@@ -255,7 +255,20 @@ fn write_content(pasteboard: &NSPasteboard, content: Incoming) {
             Incoming::Files(paths) => {
                 let urls: Vec<_> = paths.iter().map(|path| file_url(path)).collect();
                 pasteboard.writeObjects(&NSArray::from_retained_slice(&urls));
+                if let Some(folder) = paths.first().and_then(|path| path.parent()) {
+                    remove_others(folder);
+                }
             }
+        }
+    }
+}
+
+/// 清除不再使用的下載內容，只留下剪貼簿目前指向的資料夾。
+fn remove_others(current: &Path) {
+    let folders = current.parent().and_then(|cache| fs::read_dir(cache).ok());
+    for folder in folders.into_iter().flatten().flatten() {
+        if folder.path() != current {
+            let _ = fs::remove_dir_all(folder.path());
         }
     }
 }
