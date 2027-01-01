@@ -9,8 +9,11 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+postcard = { version = "1", features = ["use-std"] }
 quinn.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 ring = "0.17"
+serde = { version = "1", features = ["derive"] }
 spake2 = "0.4"
 tokio.workspace = true
+unicode-normalization = "0.1"

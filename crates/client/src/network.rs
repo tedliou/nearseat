@@ -1,13 +1,14 @@
 use std::{
     io::{self, Write},
     net::{Ipv4Addr, SocketAddr},
-    sync::mpsc::Sender,
+    sync::{Arc, mpsc::Sender},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use nearseat_protocol::{
-    CursorHeader, FrameHeader, Input, MAX_CURSOR_SIZE, MAX_FRAME_BYTES, Ping, Pong,
+    Channel, CursorHeader, FrameHeader, Input, MAX_CURSOR_SIZE, MAX_FRAME_BYTES, Ping, Pong,
+    clipboard::{Content, Outbox},
     identity::{Fingerprint, Identity},
     now_ns,
     pairing::{self, Peers},
@@ -16,7 +17,7 @@ use nearseat_protocol::{
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
 use tokio::{sync::mpsc::UnboundedReceiver, task, time};
 
-use crate::window::Event;
+use crate::{clipboard::Clipboard, window::Event};
 
 const PING_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -100,9 +101,24 @@ impl Link {
     }
 
     /// 接收影像並送出輸入，直到連線中斷或 `inputs` 的傳送端都捨棄。
-    pub async fn run(mut self, events: Sender<Event>, inputs: UnboundedReceiver<Input>) {
+    pub async fn run(
+        mut self,
+        events: Sender<Event>,
+        inputs: UnboundedReceiver<Input>,
+        copies: UnboundedReceiver<Content>,
+        clipboard: Clipboard,
+        outbox: Arc<Outbox>,
+    ) {
+        let progress = {
+            let events = events.clone();
+            move |progress| {
+                let _ = events.send(Event::Transfer(progress));
+            }
+        };
         let result = tokio::select! {
-            result = receive_frames(&self.connection, &events) => result,
+            result = receive(&self.connection, &events, &clipboard) => result,
+            result = send_copies(&self.connection, copies) => result,
+            result = outbox.serve(self.connection.clone(), progress) => result,
             result = measure_clock(&mut self.send, &mut self.recv, &events) => result,
             result = send_inputs(&self.connection, inputs) => result,
         };
@@ -124,12 +140,31 @@ fn ask_pin() -> Result<String> {
     Ok(line)
 }
 
-async fn receive_frames(connection: &Connection, events: &Sender<Event>) -> Result<()> {
-    // host 開啟的第一條是游標，之後每條是一張畫面。
-    let cursors = connection.accept_uni().await?;
-    task::spawn(receive_cursors(cursors, events.clone()));
+async fn receive(
+    connection: &Connection,
+    events: &Sender<Event>,
+    clipboard: &Clipboard,
+) -> Result<()> {
     loop {
-        let mut stream = connection.accept_uni().await.context("連線中斷")?;
+        let (channel, mut stream) = Channel::accept(connection).await.context("連線中斷")?;
+        match channel {
+            Channel::Frame => {}
+            Channel::Cursor => {
+                task::spawn(receive_cursors(stream, events.clone()));
+                continue;
+            }
+            Channel::Clipboard => {
+                let (connection, clipboard) = (connection.clone(), clipboard.clone());
+                task::spawn(async move {
+                    match Content::receive(stream).await {
+                        Ok(content) => clipboard.write(content, connection),
+                        Err(error) => eprintln!("無法接收剪貼簿：{error:#}"),
+                    }
+                });
+                continue;
+            }
+            Channel::Input => bail!("host 不應該送出輸入"),
+        }
         let header = FrameHeader::read(&mut stream).await?;
         let data = stream.read_to_end(MAX_FRAME_BYTES).await?;
         let received_ns = now_ns();
@@ -151,6 +186,16 @@ async fn receive_cursors(mut stream: RecvStream, events: Sender<Event>) -> Resul
     }
 }
 
+async fn send_copies(
+    connection: &Connection,
+    mut copies: UnboundedReceiver<Content>,
+) -> Result<()> {
+    while let Some(content) = copies.recv().await {
+        content.send(connection).await?;
+    }
+    Ok(())
+}
+
 async fn measure_clock(
     send: &mut SendStream,
     recv: &mut RecvStream,
@@ -170,7 +215,7 @@ async fn measure_clock(
 }
 
 async fn send_inputs(connection: &Connection, mut inputs: UnboundedReceiver<Input>) -> Result<()> {
-    let mut stream = connection.open_uni().await?;
+    let mut stream = Channel::Input.open(connection).await?;
     // 輸入優先於其他資料。
     stream.set_priority(1)?;
     while let Some(input) = inputs.recv().await {

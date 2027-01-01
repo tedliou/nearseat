@@ -9,7 +9,11 @@ use std::{
 };
 
 use anyhow::{Error, Result};
-use nearseat_protocol::{Input, Pong, now_ns};
+use nearseat_protocol::{
+    Input, Pong,
+    clipboard::{Outbox, Progress},
+    now_ns,
+};
 use tokio::{
     runtime::Runtime,
     sync::mpsc::{UnboundedSender, unbounded_channel},
@@ -32,6 +36,7 @@ use windows::{
 };
 
 use crate::{
+    clipboard::Clipboard,
     cursor,
     decoder::{Decoder, Picture},
     keyboard,
@@ -50,6 +55,7 @@ pub enum Event {
     Frame(Frame),
     Clock { pong: Pong, received_ns: u64 },
     Cursor(Cursor),
+    Transfer(Progress),
     Resized(u32, u32),
     Disconnected(Error),
     Closed,
@@ -63,6 +69,7 @@ thread_local! {
 struct WindowState {
     events: Sender<Event>,
     inputs: UnboundedSender<Input>,
+    clipboard: Clipboard,
     /// 畫面在視窗裡的位置，由顯示執行緒更新。
     picture: Arc<Mutex<Option<RECT>>>,
     cursor: HCURSOR,
@@ -76,10 +83,20 @@ pub fn run(runtime: &Runtime, link: Link, limit: Option<Duration>) -> Result<()>
     let (events, received) = mpsc::channel();
     let (inputs, typed) = unbounded_channel();
     let picture = Arc::new(Mutex::new(None));
-    let hwnd = create_window(events.clone(), inputs.clone(), picture.clone())?;
+    let outbox = Arc::new(Outbox::default());
+    let (copies, copied) = unbounded_channel();
+    let (clipboard, clipboard_thread) =
+        Clipboard::start(outbox.clone(), copies, runtime.handle().clone())?;
+    let hwnd = create_window(
+        events.clone(),
+        inputs.clone(),
+        clipboard.clone(),
+        picture.clone(),
+    )?;
     keyboard::install(hwnd, inputs.clone())?;
 
-    let mut network = runtime.spawn(link.run(events.clone(), typed));
+    let mut network =
+        runtime.spawn(link.run(events.clone(), typed, copied, clipboard.clone(), outbox));
     let handle = hwnd.0 as usize;
     let display = thread::spawn(move || {
         let hwnd = HWND(handle as *mut _);
@@ -95,6 +112,8 @@ pub fn run(runtime: &Runtime, link: Link, limit: Option<Duration>) -> Result<()>
     }
     let _ = events.send(Event::Closed);
     let result = display.join().expect("顯示執行緒異常結束");
+    clipboard.quit();
+    clipboard_thread.join().expect("剪貼簿執行緒異常結束");
     // 捨棄所有輸入的傳送端，網路工作會正常關閉連線。
     drop(inputs);
     WINDOW.take();
@@ -117,7 +136,7 @@ fn show(
     let mut stats = Stats::default();
     let mut shown: Option<Picture> = None;
     let mut started = None;
-    let mut titled = Instant::now();
+    let mut title = Title::new(hwnd);
     let mut next = None;
 
     let result = loop {
@@ -154,13 +173,7 @@ fn show(
                         presented_ns,
                     });
                 }
-                if titled.elapsed() > Duration::from_secs(1) {
-                    titled = Instant::now();
-                    if let Some(total) = stats.recent_total() {
-                        let title = HSTRING::from(format!("Nearseat  {total:.0} ms"));
-                        unsafe { SetWindowTextW(hwnd, &title)? };
-                    }
-                }
+                title.refresh(&stats);
                 if limit.is_some_and(|limit| started.elapsed() > limit) {
                     break Ok(());
                 }
@@ -177,6 +190,7 @@ fn show(
                 let handle = cursor::create(&shape)?.0 as usize;
                 unsafe { PostMessageW(Some(hwnd), WM_CHANGE_CURSOR, WPARAM(handle), LPARAM(0))? };
             }
+            Event::Transfer(progress) => title.transfer(progress, &stats),
             Event::Disconnected(error) => break Err(error),
             Event::Closed => break Ok(()),
         }
@@ -185,9 +199,59 @@ fn show(
     result
 }
 
+/// 標題列顯示延遲與檔案傳送進度。
+struct Title {
+    hwnd: HWND,
+    updated: Instant,
+    /// 檔案傳送的百分比與更新時間。
+    transfer: Option<(u64, Instant)>,
+}
+
+impl Title {
+    fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            updated: Instant::now(),
+            transfer: None,
+        }
+    }
+
+    fn refresh(&mut self, stats: &Stats) {
+        if self.updated.elapsed() > Duration::from_secs(1) {
+            self.show(stats);
+        }
+    }
+
+    fn transfer(&mut self, progress: Progress, stats: &Stats) {
+        let percent = progress.sent * 100 / progress.total.max(1);
+        if self.transfer.is_none_or(|(shown, _)| shown != percent) {
+            self.transfer = Some((percent, Instant::now()));
+            self.show(stats);
+        }
+    }
+
+    fn show(&mut self, stats: &Stats) {
+        self.updated = Instant::now();
+        // 完成或停止後再顯示幾秒。
+        self.transfer
+            .take_if(|(_, time)| time.elapsed() > Duration::from_secs(4));
+        let mut title = String::from("Nearseat");
+        if let Some(total) = stats.recent_total() {
+            title += &format!("  {total:.0} ms");
+        }
+        match self.transfer {
+            Some((100.., _)) => title += "  檔案已傳到 Mac",
+            Some((percent, _)) => title += &format!("  正在傳到 Mac {percent}%"),
+            None => {}
+        }
+        let _ = unsafe { SetWindowTextW(self.hwnd, &HSTRING::from(title)) };
+    }
+}
+
 fn create_window(
     events: Sender<Event>,
     inputs: UnboundedSender<Input>,
+    clipboard: Clipboard,
     picture: Arc<Mutex<Option<RECT>>>,
 ) -> Result<HWND> {
     unsafe {
@@ -204,6 +268,7 @@ fn create_window(
         WINDOW.set(Some(WindowState {
             events,
             inputs,
+            clipboard,
             picture,
             cursor: LoadCursorW(None, IDC_ARROW)?,
             buttons: 0,
@@ -253,7 +318,12 @@ extern "system" fn window_procedure(
         WM_SETFOCUS | WM_KILLFOCUS => {
             keyboard::set_focused(message == WM_SETFOCUS);
             // 失去焦點時 Mac 會放開所有按鍵，這裡也要重新計算。
-            with_window(|window| window.buttons = 0);
+            with_window(|window| {
+                window.buttons = 0;
+                if message == WM_SETFOCUS {
+                    window.clipboard.send();
+                }
+            });
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
