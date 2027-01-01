@@ -1,0 +1,64 @@
+name: ci
+on:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  gitleaks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      VERSION: 8.30.1
+      SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 安裝 gitleaks
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/gitleaks.tar.gz" "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+      - name: 掃描完整 git 歷史
+        run: '"$RUNNER_TEMP/gitleaks" git --redact --verbose'
+
+  # host 只能在 macOS 編譯，client 只能在 Windows 編譯
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            package: nearseat-host
+          - os: windows-latest
+            package: nearseat
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      PACKAGE: ${{ matrix.package }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked -p "$PACKAGE" --all-targets -- -D warnings
+      - run: cargo test --locked -p "$PACKAGE"
+
+  # main 唯一要求的檢查
+  ci:
+    if: ${{ !cancelled() }}
+    needs: [gitleaks, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 確認所有檢查都成功
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: test "$RESULTS" = "success success"
