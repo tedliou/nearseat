@@ -24,15 +24,27 @@ use windows::Win32::{
 
 /// 一次讀寫的裝置緩衝區，單位是 100 奈秒。
 const DEVICE_BUFFER: i64 = 200_000;
-/// 累積到這個長度才開始播放，用來吸收 Wi-Fi 的短暫停頓。
-const TARGET: usize = AUDIO_RATE as usize * 40 / 1000;
+/// 累積到一定長度才開始播放，用來吸收網路的短暫停頓。網路穩定時使用下限，延遲最低。
+const MIN_TARGET: usize = milliseconds(40);
+const MAX_TARGET: usize = milliseconds(120);
+/// 每次中斷後增加的長度。
+const TARGET_INCREASE: usize = milliseconds(20);
+/// 存量耗盡後，在這段時間內又收到聲音才算中斷。更久表示 Mac 停止播放，host 沒有送出靜音。
+const INTERRUPTION: usize = milliseconds(300);
+/// 持續播放這麼久都沒有中斷時，縮短一點。
+const STABLE_FRAMES: usize = milliseconds(30_000);
+const TARGET_DECREASE: usize = milliseconds(5);
 /// 偏離目標超過這個長度時，稍微改變播放速度。
-const TOLERANCE: usize = AUDIO_RATE as usize * 15 / 1000;
+const TOLERANCE: usize = milliseconds(15);
 /// 超過這個長度時直接跳到最新的聲音，避免和畫面脫節。
-const LIMIT: usize = AUDIO_RATE as usize * 200 / 1000;
+const LIMIT: usize = milliseconds(250);
 /// 調整速度的幅度，音高變化小到聽不出來。
 const ADJUSTMENT: f64 = 0.003;
 const DEVICE_CHECK: Duration = Duration::from_secs(1);
+
+const fn milliseconds(length: usize) -> usize {
+    AUDIO_RATE as usize * length / 1000
+}
 
 /// 專用執行緒的控制端。
 #[derive(Clone)]
@@ -211,38 +223,66 @@ fn default_device() -> Result<(IMMDevice, String)> {
 }
 
 /// 吸收網路抖動，以及兩台電腦取樣時鐘的些微差異。
-#[derive(Default)]
 struct JitterBuffer {
     frames: VecDeque<AudioFrame>,
+    /// 目前要維持的存量。
+    target: usize,
+    /// 存量耗盡後經過的長度。
+    starved: Option<usize>,
+    /// 上次中斷或調整後連續播放的長度。
+    stable: usize,
     playing: bool,
     /// 下一個輸出位置，介於最前面兩個取樣之間。
     position: f64,
 }
 
+impl Default for JitterBuffer {
+    fn default() -> Self {
+        Self {
+            frames: VecDeque::new(),
+            target: MIN_TARGET,
+            starved: None,
+            stable: 0,
+            playing: false,
+            position: 0.0,
+        }
+    }
+}
+
 impl JitterBuffer {
     fn push(&mut self, frames: &[AudioFrame]) {
+        if self
+            .starved
+            .take()
+            .is_some_and(|length| length < INTERRUPTION)
+        {
+            self.target = (self.target + TARGET_INCREASE).min(MAX_TARGET);
+        }
         self.frames.extend(frames);
         if self.frames.len() > LIMIT {
-            self.frames.drain(..self.frames.len() - TARGET);
+            self.frames.drain(..self.frames.len() - self.target);
         }
     }
 
     fn read(&mut self, output: &mut [AudioFrame]) {
         // 存量不足時先輸出靜音，累積後再開始，避免斷斷續續。
-        self.playing |= self.frames.len() >= TARGET;
+        self.playing |= self.frames.len() >= self.target;
         let step = match self.frames.len() {
-            length if length > TARGET + TOLERANCE => 1.0 + ADJUSTMENT,
-            length if length + TOLERANCE < TARGET => 1.0 - ADJUSTMENT,
+            length if length > self.target + TOLERANCE => 1.0 + ADJUSTMENT,
+            length if length + TOLERANCE < self.target => 1.0 - ADJUSTMENT,
             _ => 1.0,
         };
         for frame in output {
             *frame = AudioFrame::default();
             if !self.playing {
+                self.starved = self.starved.map(|length| length + 1);
                 continue;
             }
             let [Some(first), Some(second)] = [self.frames.front(), self.frames.get(1)] else {
                 self.playing = false;
                 self.position = 0.0;
+                self.stable = 0;
+                self.starved = Some(0);
                 self.frames.clear();
                 continue;
             };
@@ -250,6 +290,11 @@ impl JitterBuffer {
                 let (a, b) = (f64::from(first[channel]), f64::from(second[channel]));
                 (a + (b - a) * self.position).round() as i16
             });
+            self.stable += 1;
+            if self.stable == STABLE_FRAMES {
+                self.stable = 0;
+                self.target = (self.target - TARGET_DECREASE).max(MIN_TARGET);
+            }
             self.position += step;
             while self.position >= 1.0 {
                 self.position -= 1.0;
@@ -271,7 +316,7 @@ mod tests {
     fn waits_for_enough_audio_then_plays_without_changes() {
         let mut buffer = JitterBuffer::default();
         let mut output = vec![[1, 1]; 100];
-        buffer.push(&tone(TARGET - 1));
+        buffer.push(&tone(MIN_TARGET - 1));
         buffer.read(&mut output);
         assert_eq!(output, vec![[0, 0]; 100]);
 
@@ -289,8 +334,39 @@ mod tests {
         for tick in 0..12_000 {
             buffer.push(&tone(if tick % 2 == 0 { 481 } else { 480 }));
             buffer.read(&mut output);
-            assert!(buffer.frames.len() <= TARGET + TOLERANCE + 960);
+            assert!(buffer.frames.len() <= MIN_TARGET + TOLERANCE + 960);
         }
         assert!(buffer.playing);
+    }
+
+    /// 播放一段聲音後停止指定的長度。
+    fn play_then_wait(buffer: &mut JitterBuffer, wait: usize) {
+        let mut output = vec![[0, 0]; 480];
+        buffer.push(&tone(MAX_TARGET));
+        for _ in 0..(MAX_TARGET + wait) / output.len() + 1 {
+            buffer.read(&mut output);
+        }
+    }
+
+    #[test]
+    fn grows_only_after_short_interruptions_and_recovers_when_stable() {
+        let mut buffer = JitterBuffer::default();
+        for _ in 0..10 {
+            play_then_wait(&mut buffer, INTERRUPTION);
+        }
+        assert_eq!(buffer.target, MIN_TARGET);
+
+        for _ in 0..10 {
+            play_then_wait(&mut buffer, milliseconds(50));
+        }
+        assert_eq!(buffer.target, MAX_TARGET);
+
+        let mut output = vec![[0, 0]; 480];
+        buffer.push(&tone(MAX_TARGET));
+        for _ in 0..STABLE_FRAMES / output.len() + 2 {
+            buffer.push(&tone(output.len()));
+            buffer.read(&mut output);
+        }
+        assert_eq!(buffer.target, MAX_TARGET - TARGET_DECREASE);
     }
 }
