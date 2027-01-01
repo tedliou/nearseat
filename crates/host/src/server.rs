@@ -1,22 +1,23 @@
 use std::{
     net::Ipv4Addr,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use nearseat_protocol::{
     Channel, Input, PORT, Ping, Pong,
-    identity::{Fingerprint, Identity},
+    handshake::{self, Hello, Welcome, display_name},
+    identity::{Fingerprint, Identity, Peer},
     now_ns,
     pairing::{self, Peers},
     tls,
 };
-use objc2_core_graphics::{CGPreflightPostEventAccess, CGRequestPostEventAccess};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use tokio::{sync::mpsc, task, time::timeout};
 
 use crate::{
+    advertise::Advertisement,
     capture::Capture,
     clipboard::{self, Clipboard},
     cursor::{self, Cursor},
@@ -26,71 +27,170 @@ use crate::{
 
 const GREETING_TIMEOUT: Duration = Duration::from_secs(5);
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(120);
-/// 連續輸入錯誤達到上限後停止配對，重新啟動 host 才會恢復，避免逐一嘗試所有號碼。
+/// 連續輸入錯誤達到上限後停止配對，重新啟動才會恢復，避免逐一嘗試所有號碼。
 const MAX_PAIRING_FAILURES: u32 = 5;
+const DISCONNECTED_BY_USER: &str = "Mac 已中斷連線。";
 
-struct Host {
-    identity: Identity,
-    bitrate: u32,
-    /// 配對連續失敗的次數。鎖住期間代表正在配對，一次只處理一台電腦。
-    pairing: tokio::sync::Mutex<u32>,
-    /// 目前操作這台 Mac 的連線。
-    session: Mutex<Option<Connection>>,
+/// 通知介面更新。會從背景執行緒送出。
+pub enum Event {
+    PairingStarted {
+        name: String,
+        pin: String,
+    },
+    PairingEnded,
+    /// 目前的連線或已配對的電腦改變。
+    Changed,
 }
 
-#[tokio::main]
-pub async fn run(bitrate: u32) -> Result<()> {
-    if !CGPreflightPostEventAccess() {
-        CGRequestPostEventAccess();
-        println!(
-            "還不能接收鍵盤與滑鼠。請在「系統設定 > 隱私權與安全性 > 輔助使用」\
-             允許執行 nearseat-host 的程式，再重新啟動。"
-        );
-    }
-    clipboard::clean_cache()?;
-    let host = Arc::new(Host {
-        identity: Identity::load()?,
-        bitrate,
-        pairing: tokio::sync::Mutex::new(0),
-        session: Mutex::new(None),
-    });
-    let config = tls::server_config(&host.identity)?;
-    let endpoint = Endpoint::server(config, (Ipv4Addr::UNSPECIFIED, PORT).into())
-        .with_context(|| format!("無法使用 UDP {PORT}"))?;
-    println!("等待連線，按 Control + C 結束");
+struct Session {
+    connection: Connection,
+    peer: Peer,
+    started: Instant,
+}
 
-    while let Some(incoming) = endpoint.accept().await {
-        let host = host.clone();
-        task::spawn(async move {
-            let address = incoming.remote_address().ip();
-            let Ok(connection) = incoming.await else {
-                return;
-            };
-            let (code, reason) = match host.serve(&connection).await {
-                Ok(()) => (0u8, String::new()),
-                Err(error) => (1, format!("{error:#}")),
-            };
-            println!("{address} 連線結束 {reason}");
-            // 其他工作也持有連線，要明確關閉，client 才會立刻知道原因。
-            connection.close(code.into(), reason.as_bytes());
-        });
-    }
-    Ok(())
+/// 目前操作這台 Mac 的電腦。
+pub struct Status {
+    pub name: String,
+    pub started: Instant,
+}
+
+pub struct Host {
+    identity: Identity,
+    name: String,
+    bitrate: u32,
+    notify: Box<dyn Fn(Event) + Send + Sync>,
+    /// 配對連續失敗的次數。鎖住期間代表正在配對，一次只處理一台電腦。
+    pairing: tokio::sync::Mutex<u32>,
+    /// 正在配對的連線，讓使用者可以拒絕。
+    pairing_connection: Mutex<Option<Connection>>,
+    session: Mutex<Option<Session>>,
+    /// 允許連線時才公告。
+    advertisement: Mutex<Option<Advertisement>>,
 }
 
 impl Host {
+    pub fn new(
+        name: String,
+        bitrate: u32,
+        notify: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>> {
+        clipboard::clean_cache()?;
+        Ok(Arc::new(Self {
+            identity: Identity::load()?,
+            name,
+            bitrate,
+            notify: Box::new(notify),
+            pairing: tokio::sync::Mutex::new(0),
+            pairing_connection: Mutex::new(None),
+            session: Mutex::new(None),
+            advertisement: Mutex::new(None),
+        }))
+    }
+
+    pub fn status(&self) -> Option<Status> {
+        let session = self.session.lock().unwrap();
+        session.as_ref().map(|session| Status {
+            name: session.peer.name.clone(),
+            started: session.started,
+        })
+    }
+
+    pub fn peers(&self) -> Vec<Peer> {
+        self.identity.peers()
+    }
+
+    pub fn is_allowed(&self) -> bool {
+        self.advertisement.lock().unwrap().is_some()
+    }
+
+    /// 開始或停止接受連線。停止時也會中斷目前的連線。
+    pub fn set_allowed(&self, allowed: bool) -> Result<()> {
+        let mut advertisement = self.advertisement.lock().unwrap();
+        if allowed && advertisement.is_none() {
+            *advertisement = Some(Advertisement::start(self.identity.fingerprint())?);
+        } else if !allowed {
+            *advertisement = None;
+            drop(advertisement);
+            self.reject_pairing();
+            self.disconnect();
+        }
+        Ok(())
+    }
+
+    pub fn disconnect(&self) {
+        if let Some(session) = &*self.session.lock().unwrap() {
+            close(&session.connection, DISCONNECTED_BY_USER);
+        }
+    }
+
+    pub fn reject_pairing(&self) {
+        if let Some(connection) = &*self.pairing_connection.lock().unwrap() {
+            close(connection, "Mac 拒絕了這次配對。");
+        }
+    }
+
+    /// 移除已配對的電腦。對方正在操作時立刻中斷。
+    pub fn forget(&self, fingerprint: Fingerprint) -> Result<()> {
+        self.identity.forget(fingerprint)?;
+        if let Some(session) = &*self.session.lock().unwrap()
+            && session.peer.fingerprint == fingerprint
+        {
+            close(&session.connection, DISCONNECTED_BY_USER);
+        }
+        (self.notify)(Event::Changed);
+        Ok(())
+    }
+
+    /// 接受連線，直到程式結束。
+    #[tokio::main]
+    pub async fn run(self: Arc<Self>) -> Result<()> {
+        let config = tls::server_config(&self.identity)?;
+        let endpoint = Endpoint::server(config, (Ipv4Addr::UNSPECIFIED, PORT).into())
+            .with_context(|| format!("無法使用 UDP {PORT}"))?;
+        while let Some(incoming) = endpoint.accept().await {
+            if !self.is_allowed() {
+                incoming.refuse();
+                continue;
+            }
+            let host = self.clone();
+            task::spawn(async move {
+                let Ok(connection) = incoming.await else {
+                    return;
+                };
+                let reason = match host.serve(&connection).await {
+                    Ok(()) => String::new(),
+                    Err(error) => format!("{error:#}"),
+                };
+                eprintln!("{} 連線結束 {reason}", connection.remote_address().ip());
+                // 其他工作也持有連線，要明確關閉，client 才會立刻知道原因。
+                close(&connection, &reason);
+                let mut session = host.session.lock().unwrap();
+                // 已經由新的連線取代時，不能清除對方的紀錄。
+                session.take_if(|session| session.connection.stable_id() == connection.stable_id());
+                drop(session);
+                (host.notify)(Event::Changed);
+            });
+        }
+        Ok(())
+    }
+
     async fn serve(&self, connection: &Connection) -> Result<()> {
         let (mut send, mut recv) = timeout(GREETING_TIMEOUT, connection.accept_bi())
             .await
             .context("對方沒有回應")??;
-        self.authorize(connection, &mut send, &mut recv).await?;
+        let peer = self.authorize(connection, &mut send, &mut recv).await?;
+        self.identity.remember(peer.clone())?;
 
         // 新的連線取代舊的，網路中斷後重新連線時不必等舊連線逾時。
-        let previous = self.session.lock().unwrap().replace(connection.clone());
+        let previous = self.session.lock().unwrap().replace(Session {
+            connection: connection.clone(),
+            peer,
+            started: Instant::now(),
+        });
         if let Some(previous) = previous {
-            previous.close(1u8.into(), "已由新的連線取代".as_bytes());
+            close(&previous.connection, "另一台電腦開始操作這台 Mac。");
         }
-        println!("{} 正在操作", connection.remote_address().ip());
+        (self.notify)(Event::Changed);
 
         task::spawn(send_cursors(connection.clone()));
         send.set_priority(1)?;
@@ -105,41 +205,59 @@ impl Host {
         connection: &Connection,
         send: &mut SendStream,
         recv: &mut RecvStream,
-    ) -> Result<()> {
-        let peer = Fingerprint::of_peer(connection)?;
-        let mut knows_host = [0];
-        timeout(GREETING_TIMEOUT, recv.read_exact(&mut knows_host))
+    ) -> Result<Peer> {
+        let hello: Hello = timeout(GREETING_TIMEOUT, handshake::read(recv))
             .await
             .context("對方沒有回應")??;
-        let paired = knows_host == [1] && self.identity.is_paired(peer);
-        send.write_all(&[paired.into()]).await?;
-        if paired {
-            return Ok(());
-        }
-
-        let Ok(mut failures) = self.pairing.try_lock() else {
-            bail!("另一台電腦正在配對，請稍後再試");
+        let peer = Peer {
+            fingerprint: Fingerprint::of_peer(connection)?,
+            name: display_name(&hello.name),
+            address: None,
         };
-        if *failures >= MAX_PAIRING_FAILURES {
-            bail!("號碼錯誤次數過多，請在 Mac 重新啟動 nearseat-host");
+        let paired = hello.knows_host && self.identity.is_paired(peer.fingerprint);
+        let welcome = Welcome {
+            name: self.name.clone(),
+            paired,
+        };
+        handshake::write(send, &welcome).await?;
+        if !paired {
+            self.pair(connection, send, recv, &peer).await?;
         }
+        Ok(peer)
+    }
+
+    async fn pair(
+        &self,
+        connection: &Connection,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+        peer: &Peer,
+    ) -> Result<()> {
+        let Ok(mut failures) = self.pairing.try_lock() else {
+            bail!("另一台電腦正在配對，請稍後再試。");
+        };
+        ensure!(
+            *failures < MAX_PAIRING_FAILURES,
+            "號碼錯誤次數過多，請在 Mac 重新打開 Nearseat。"
+        );
         let pin = pairing::random_pin()?;
-        let address = connection.remote_address().ip();
-        println!("{address} 想要連線，在 Windows 輸入這組號碼：{pin}");
+        *self.pairing_connection.lock().unwrap() = Some(connection.clone());
+        (self.notify)(Event::PairingStarted {
+            name: peer.name.clone(),
+            pin: pin.clone(),
+        });
         let peers = Peers {
             host: self.identity.fingerprint(),
-            client: peer,
+            client: peer.fingerprint,
         };
-        let accepted = timeout(PAIRING_TIMEOUT, pairing::accept(send, recv, &pin, peers))
-            .await
-            .context("沒有在時限內輸入號碼")??;
-        if !accepted {
+        let accepted = timeout(PAIRING_TIMEOUT, pairing::accept(send, recv, &pin, peers)).await;
+        self.pairing_connection.lock().unwrap().take();
+        (self.notify)(Event::PairingEnded);
+        if !accepted.context("沒有在時限內輸入號碼。")?? {
             *failures += 1;
-            bail!("號碼不正確");
+            bail!(pairing::WRONG_PIN);
         }
         *failures = 0;
-        self.identity.add_paired(peer)?;
-        println!("{address} 已配對");
         Ok(())
     }
 
@@ -165,6 +283,12 @@ impl Host {
             });
         }
     }
+}
+
+/// 關閉連線並附上顯示給對方的原因。
+fn close(connection: &Connection, reason: &str) {
+    let code = u8::from(!reason.is_empty());
+    connection.close(code.into(), reason.as_bytes());
 }
 
 async fn answer_pings(mut send: SendStream, mut recv: RecvStream) -> Result<()> {

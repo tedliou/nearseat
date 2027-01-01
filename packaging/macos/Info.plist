@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.tedliou.nearseat</string>
+  <key>CFBundleName</key>
+  <string>Nearseat</string>
+  <key>CFBundleExecutable</key>
+  <string>nearseat-host</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>@VERSION@</string>
+  <key>CFBundleVersion</key>
+  <string>@VERSION@</string>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_TW</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_nearseat._udp</string>
+  </array>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>讓同一個網路中的 Windows 電腦找到並連線到這台 Mac。</string>
+</dict>
+</plist>

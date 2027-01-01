@@ -13,6 +13,9 @@ use spake2::{Ed25519Group, Identity as Name, Password, Spake2};
 
 use crate::identity::Fingerprint;
 
+/// PIN 不正確時關閉連線的原因。client 收到後可以重新輸入。
+pub const WRONG_PIN: &str = "號碼不正確。";
+
 const MESSAGE_SIZE: usize = 33;
 const PROOF_SIZE: usize = 32;
 const HOST: &[u8] = b"nearseat host";

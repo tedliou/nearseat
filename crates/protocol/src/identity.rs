@@ -1,22 +1,22 @@
 //! 每台電腦第一次執行時產生一組憑證，之後以憑證的 SHA-256 指紋辨識彼此。
 
 use std::{
-    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use quinn::{
     Connection,
     rustls::pki_types::{CertificateDer, PrivateKeyDer},
 };
 use ring::digest::{SHA256, digest};
+use serde::{Deserialize, Serialize};
 
 /// 憑證的 SHA-256 指紋。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Fingerprint([u8; 32]);
 
 impl Fingerprint {
@@ -38,6 +38,23 @@ impl Fingerprint {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// 在區域網路公告的簡短代號，只用來找到同一台電腦。是否信任仍由完整的指紋決定。
+    pub fn short_id(&self) -> String {
+        self.0[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+}
+
+/// 已配對的電腦。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Peer {
+    pub fingerprint: Fingerprint,
+    pub name: String,
+    /// 最近一次連線成功的位址，只有 client 會記錄。
+    pub address: Option<String>,
 }
 
 /// 本機的憑證與已配對的電腦，存放在使用者的應用程式資料夾。
@@ -45,15 +62,13 @@ pub struct Identity {
     pub certificate: CertificateDer<'static>,
     key: Vec<u8>,
     directory: PathBuf,
-    paired: Mutex<HashSet<Fingerprint>>,
+    /// 最近連線的排在最前面。
+    peers: Mutex<Vec<Peer>>,
 }
 
 impl Identity {
     pub fn load() -> Result<Self> {
-        Self::load_from(data_directory()?)
-    }
-
-    fn load_from(directory: PathBuf) -> Result<Self> {
+        let directory = data_directory()?;
         fs::create_dir_all(&directory)
             .with_context(|| format!("無法建立 {}", directory.display()))?;
         let (certificate_path, key_path) =
@@ -70,20 +85,16 @@ impl Identity {
             }
             Err(error) => return Err(error).context("無法讀取本機憑證"),
         };
-        let paired = match fs::read(directory.join("paired")) {
-            Ok(bytes) => {
-                ensure!(bytes.len() % 32 == 0, "已配對的電腦清單毀損");
-                let (chunks, _) = bytes.as_chunks::<32>();
-                chunks.iter().map(|chunk| Fingerprint(*chunk)).collect()
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => HashSet::new(),
+        let peers = match fs::read(directory.join("peers")) {
+            Ok(bytes) => postcard::from_bytes(&bytes).context("已配對的電腦清單毀損")?,
+            Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error).context("無法讀取已配對的電腦"),
         };
         Ok(Self {
             certificate: certificate.into(),
             key,
             directory,
-            paired: Mutex::new(paired),
+            peers: Mutex::new(peers),
         })
     }
 
@@ -95,19 +106,39 @@ impl Identity {
         Fingerprint::of(&self.certificate)
     }
 
-    pub fn is_paired(&self, peer: Fingerprint) -> bool {
-        self.paired.lock().unwrap().contains(&peer)
+    /// 已配對的電腦，最近連線的排在最前面。
+    pub fn peers(&self) -> Vec<Peer> {
+        self.peers.lock().unwrap().clone()
     }
 
-    pub fn add_paired(&self, peer: Fingerprint) -> Result<()> {
-        if self.paired.lock().unwrap().insert(peer) {
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.directory.join("paired"))?
-                .write_all(&peer.0)?;
+    pub fn is_paired(&self, fingerprint: Fingerprint) -> bool {
+        let peers = self.peers.lock().unwrap();
+        peers.iter().any(|peer| peer.fingerprint == fingerprint)
+    }
+
+    /// 新增或更新已配對的電腦，並移到最前面。
+    pub fn remember(&self, peer: Peer) -> Result<()> {
+        self.update(|peers| {
+            peers.retain(|known| known.fingerprint != peer.fingerprint);
+            peers.insert(0, peer);
+        })
+    }
+
+    pub fn forget(&self, fingerprint: Fingerprint) -> Result<()> {
+        self.update(|peers| peers.retain(|known| known.fingerprint != fingerprint))
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Vec<Peer>)) -> Result<()> {
+        let mut peers = self.peers.lock().unwrap();
+        let before = peers.clone();
+        change(&mut peers);
+        if *peers == before {
+            return Ok(());
         }
-        Ok(())
+        // 先寫入暫存檔再取代，中途斷電也不會留下毀損的清單。
+        let temporary = self.directory.join("peers.new");
+        fs::write(&temporary, postcard::to_stdvec(&*peers)?)?;
+        fs::rename(temporary, self.directory.join("peers")).context("無法儲存已配對的電腦")
     }
 }
 
@@ -122,7 +153,7 @@ fn data_directory() -> Result<PathBuf> {
 }
 
 /// 建立只有目前使用者能讀取的檔案。Windows 會沿用使用者資料夾的權限。
-fn create_private(path: &PathBuf) -> Result<File> {
+fn create_private(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

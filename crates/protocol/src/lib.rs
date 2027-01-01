@@ -1,12 +1,13 @@
 //! host 與 client 共用的身分、配對與傳輸格式。
 //!
 //! 一條 QUIC 連線包含這些 stream：
-//! - 控制：client 開啟的第一條雙向 stream。先確認身分，需要時進行 [`pairing`]，之後 client 送
+//! - 控制：client 開啟的第一條雙向 stream。先交換 [`handshake`]，需要時進行 [`pairing`]，之後 client 送
 //!   [`Ping`]，host 回 [`Pong`]，用來換算兩台電腦的時鐘。
 //! - 單向 stream：開頭一個位元組是 [`Channel`]，說明後面的內容。
 //! - 其他雙向 stream：向對方要求 [`clipboard`] 裡的檔案內容。
 
 pub mod clipboard;
+pub mod handshake;
 pub mod identity;
 mod input;
 pub mod pairing;
@@ -20,7 +21,12 @@ use anyhow::{Result, bail};
 use quinn::{Connection, RecvStream, SendStream};
 
 pub const PORT: u16 = 47800;
-pub const ALPN: &[u8] = b"nearseat/2";
+pub const ALPN: &[u8] = b"nearseat/3";
+/// 在區域網路公告的 DNS-SD 服務類型。
+pub const SERVICE_TYPE: &str = "_nearseat._udp";
+/// 服務的 TXT 紀錄裡，[`identity::Fingerprint::short_id`] 的鍵。
+pub const SERVICE_ID_KEY: &str = "id";
+
 /// 單向 stream 的內容。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

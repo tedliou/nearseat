@@ -1,14 +1,18 @@
 #[cfg(not(target_os = "macos"))]
 compile_error!("nearseat-host 只能在 macOS 編譯");
 
+mod advertise;
 mod annexb;
+mod app;
 mod capture;
 mod clipboard;
 mod cursor;
 mod encoder;
 mod injector;
 mod keyboard;
+mod permissions;
 mod server;
+mod views;
 
 use anyhow::{Context, Result, bail};
 
@@ -45,5 +49,5 @@ fn main() -> Result<()> {
     if !(1..=300).contains(&megabits) {
         bail!("位元率要在 1 到 300 Mbps 之間");
     }
-    server::run(megabits * 1_000_000)
+    app::run(megabits * 1_000_000)
 }
