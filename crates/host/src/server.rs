@@ -6,7 +6,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use nearseat_protocol::{
-    Input, PORT, Ping, Pong,
+    Channel, Input, PORT, Ping, Pong,
     identity::{Fingerprint, Identity},
     now_ns,
     pairing::{self, Peers},
@@ -18,6 +18,7 @@ use tokio::{sync::mpsc, task, time::timeout};
 
 use crate::{
     capture::Capture,
+    clipboard::Clipboard,
     cursor::{self, Cursor},
     encoder::InFlight,
     injector,
@@ -90,12 +91,10 @@ impl Host {
         }
         println!("{} 正在操作", connection.remote_address().ip());
 
-        // 先開啟游標的 stream，client 依順序辨識。
-        let cursor = connection.open_uni().await?;
-        task::spawn(send_cursors(cursor));
+        task::spawn(send_cursors(connection.clone()));
         send.set_priority(1)?;
         task::spawn(answer_pings(send, recv));
-        task::spawn(receive_inputs(connection.clone()));
+        task::spawn(receive(connection.clone(), Clipboard::start(connection)));
         self.send_video(connection).await
     }
 
@@ -153,7 +152,7 @@ impl Host {
                 frame = frames.recv() => frame.context("畫面擷取已停止")??,
                 _ = connection.closed() => return Ok(()),
             };
-            let mut stream = connection.open_uni().await?;
+            let mut stream = Channel::Frame.open(connection).await?;
             frame.header.write(&mut stream).await?;
             stream.write_all(&frame.data).await?;
             stream.finish()?;
@@ -175,15 +174,27 @@ async fn answer_pings(mut send: SendStream, mut recv: RecvStream) -> Result<()> 
     }
 }
 
-async fn receive_inputs(connection: Connection) -> Result<()> {
-    let mut stream = connection.accept_uni().await?;
+async fn receive(connection: Connection, clipboard: Clipboard) -> Result<()> {
+    loop {
+        match Channel::accept(&connection).await? {
+            (Channel::Input, stream) => {
+                task::spawn(receive_inputs(stream));
+            }
+            (Channel::Clipboard, stream) => clipboard.receive(stream),
+            (channel, _) => bail!("client 不應該送出 {channel:?}"),
+        }
+    }
+}
+
+async fn receive_inputs(mut stream: RecvStream) -> Result<()> {
     let injector = injector::spawn();
     loop {
         injector.send(Input::read(&mut stream).await?)?;
     }
 }
 
-async fn send_cursors(mut stream: SendStream) -> Result<()> {
+async fn send_cursors(connection: Connection) -> Result<()> {
+    let mut stream = Channel::Cursor.open(&connection).await?;
     let mut cursors = cursor::watch();
     while let Some(Cursor { header, pixels }) = cursors.recv().await {
         header.write(&mut stream).await?;

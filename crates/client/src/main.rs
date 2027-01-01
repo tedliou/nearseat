@@ -1,12 +1,15 @@
 #[cfg(not(windows))]
 compile_error!("nearseat 只能在 Windows 編譯");
 
+mod clipboard;
 mod cursor;
 mod decoder;
+mod image;
 mod keyboard;
 mod network;
 mod renderer;
 mod stats;
+mod virtual_files;
 mod window;
 
 use std::{

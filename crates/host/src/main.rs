@@ -3,6 +3,7 @@ compile_error!("nearseat-host 只能在 macOS 編譯");
 
 mod annexb;
 mod capture;
+mod clipboard;
 mod cursor;
 mod encoder;
 mod injector;

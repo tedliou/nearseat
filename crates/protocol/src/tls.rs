@@ -28,8 +28,8 @@ pub fn server_config(identity: &Identity) -> Result<ServerConfig> {
     let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     let mut transport = transport()?;
     transport
-        .max_concurrent_bidi_streams(1u8.into())
-        .max_concurrent_uni_streams(1u8.into());
+        // 輸入一條，其餘是剪貼簿。
+        .max_concurrent_uni_streams(4u8.into());
     config.transport_config(Arc::new(transport));
     Ok(config)
 }
