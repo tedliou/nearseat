@@ -18,7 +18,7 @@ use tokio::{sync::mpsc, task, time::timeout};
 
 use crate::{
     capture::Capture,
-    clipboard::Clipboard,
+    clipboard::{self, Clipboard},
     cursor::{self, Cursor},
     encoder::InFlight,
     injector,
@@ -47,6 +47,7 @@ pub async fn run(bitrate: u32) -> Result<()> {
              允許執行 nearseat-host 的程式，再重新啟動。"
         );
     }
+    clipboard::clean_cache()?;
     let host = Arc::new(Host {
         identity: Identity::load()?,
         bitrate,

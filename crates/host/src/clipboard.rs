@@ -109,11 +109,27 @@ async fn receive(
     Ok(())
 }
 
+fn cache_folder() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("沒有設定 HOME")?;
+    Ok(PathBuf::from(home).join("Library/Caches/Nearseat/Clipboard"))
+}
+
+/// 在 host 啟動時清除先前下載的檔案。剪貼簿仍指向它們時保留，讓使用者還能貼上。
+pub fn clean_cache() -> Result<()> {
+    let cache = cache_folder()?;
+    let in_use = autoreleasepool(|_| {
+        let paths = unsafe { file_paths(&NSPasteboard::generalPasteboard()) };
+        paths.iter().any(|path| path.starts_with(&cache))
+    });
+    if !in_use && cache.exists() {
+        fs::remove_dir_all(&cache).context("無法清除先前下載的檔案")?;
+    }
+    Ok(())
+}
+
 /// 下載到快取資料夾，回傳最上層的項目。
 async fn download(connection: &Connection, list: &FileList) -> Result<Vec<PathBuf>> {
-    let home = std::env::var_os("HOME").context("沒有設定 HOME")?;
-    let cache = PathBuf::from(home).join("Library/Caches/Nearseat/Clipboard");
-    let folder = cache.join(list.id.to_string());
+    let folder = cache_folder()?.join(list.id.to_string());
     // 同一份清單先前可能下載到一半。其他資料夾可能還在剪貼簿上，寫入新的內容後才清除。
     if let Err(error) = fs::remove_dir_all(&folder)
         && error.kind() != std::io::ErrorKind::NotFound

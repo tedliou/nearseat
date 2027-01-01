@@ -20,13 +20,11 @@ use windows::{
     Win32::{
         Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM},
         System::{
-            Com::IDataObject,
             DataExchange::*,
             LibraryLoader::GetModuleHandleW,
             Memory::{GlobalLock, GlobalSize, GlobalUnlock},
             Ole::{
-                CF_DIB, CF_HDROP, CF_UNICODETEXT, OleInitialize, OleIsCurrentClipboard,
-                OleSetClipboard, OleUninitialize,
+                CF_DIB, CF_HDROP, CF_UNICODETEXT, OleInitialize, OleSetClipboard, OleUninitialize,
             },
         },
         UI::{
@@ -119,8 +117,8 @@ struct Worker {
     runtime: Handle,
     /// 最近一次送出或寫入時的剪貼簿編號。
     seen: u32,
-    /// 目前放在剪貼簿的 Mac 檔案。
-    offered: Option<IDataObject>,
+    /// 放入 Mac 檔案時的剪貼簿編號。
+    offered: Option<u32>,
     png: u32,
 }
 
@@ -220,9 +218,8 @@ impl Worker {
             }
             Command::Quit => {
                 // 連線結束後無法再提供檔案，所以從剪貼簿移除。文字與圖片會留著。
-                if let Some(offered) = self.offered.take()
-                    && unsafe { OleIsCurrentClipboard(&offered) }.is_ok()
-                {
+                // 編號改變表示剪貼簿已經是其他內容，不能清除。
+                if self.offered == Some(unsafe { GetClipboardSequenceNumber() }) {
                     unsafe { OleSetClipboard(None)? };
                 }
                 unsafe { PostQuitMessage(0) };
@@ -286,7 +283,7 @@ impl Worker {
             Content::Files(list) => {
                 let files = virtual_files::create(list, connection, self.runtime.clone());
                 unsafe { OleSetClipboard(&files)? };
-                self.offered = Some(files);
+                self.offered = Some(unsafe { GetClipboardSequenceNumber() });
                 Ok(())
             }
         }
