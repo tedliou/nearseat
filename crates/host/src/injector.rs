@@ -60,7 +60,7 @@ struct Injector {
 impl Injector {
     fn new() -> Self {
         Self {
-            source: CGEventSource::new(CGEventSourceStateID::HIDSystemState),
+            source: CGEventSource::new(CGEventSourceStateID::Private),
             keyboard: Keyboard::default(),
             modifiers: Vec::new(),
             switching: false,
@@ -186,7 +186,7 @@ impl Injector {
             CGEventField::KeyboardEventAutorepeat,
             repeat.into(),
         );
-        self.post(event);
+        self.post(event, key_flags(code));
         if self.switching && code == keyboard::CONTROL && !down {
             self.switching = false;
             thread::sleep(SWITCH_SETTLE);
@@ -237,7 +237,7 @@ impl Injector {
         );
         let event = event.as_deref();
         CGEvent::set_integer_value_field(event, CGEventField::MouseEventClickState, clicks);
-        self.post(event);
+        self.post(event, CGEventFlags::empty());
     }
 
     fn scroll_step(&mut self) {
@@ -258,16 +258,12 @@ impl Injector {
         );
         let event = event.as_deref();
         CGEvent::set_integer_value_field(event, CGEventField::ScrollWheelEventIsContinuous, 1);
-        self.post(event);
+        self.post(event, CGEventFlags::empty());
     }
 
-    fn post(&self, event: Option<&CGEvent>) {
-        let modifiers = CGEventFlags::MaskCommand
-            | CGEventFlags::MaskShift
-            | CGEventFlags::MaskAlternate
-            | CGEventFlags::MaskControl;
-        // 保留方向鍵等按鍵自帶的旗標，只換掉修飾鍵。
-        let mut flags = CGEvent::flags(event) - modifiers;
+    /// 旗標完全由這裡決定。系統填入的預設值會沿用前一個按鍵的狀態，方向鍵之後的字母會被當成
+    /// 按著 Fn，例如 Fn + D 會啟動聽寫。
+    fn post(&self, event: Option<&CGEvent>, mut flags: CGEventFlags) {
         for code in &self.modifiers {
             flags |= match *code {
                 keyboard::COMMAND | keyboard::RIGHT_COMMAND => CGEventFlags::MaskCommand,
@@ -278,5 +274,18 @@ impl Injector {
         }
         CGEvent::set_flags(event, flags);
         CGEvent::post(CGEventTapLocation::HIDEventTap, event);
+    }
+}
+
+/// 實體鍵盤的這些按鍵固定帶有 Fn 或數字鍵盤旗標，有些 App 靠它們辨識按鍵。
+fn key_flags(code: KeyCode) -> CGEventFlags {
+    match code {
+        // 方向鍵
+        0x7B..=0x7E => CGEventFlags::MaskSecondaryFn | CGEventFlags::MaskNumericPad,
+        // F1 到 F12、Help、Home、Page Up、Delete、End、Page Down
+        0x60..=0x65 | 0x67 | 0x6D | 0x6F | 0x72..=0x7A => CGEventFlags::MaskSecondaryFn,
+        // 數字鍵盤
+        0x41..=0x5C => CGEventFlags::MaskNumericPad,
+        _ => CGEventFlags::empty(),
     }
 }
