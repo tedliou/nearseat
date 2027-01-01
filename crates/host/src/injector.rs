@@ -20,6 +20,12 @@ const PIXELS_PER_NOTCH: f64 = 100.0;
 const SCROLL_TICK: Duration = Duration::from_millis(8);
 /// 每次送出剩餘距離的比例，一格大約在 100 ms 內捲完。
 const SCROLL_STEP: f64 = 0.3;
+/// 切換輸入法時 Space 按住的時間，以及放開 Space 到放開 Control 的間隔。
+/// 在 macOS 27.2 實測，兩個按鍵緊接著放開時不會切換。
+const SWITCH_HOLD: Duration = Duration::from_millis(30);
+const SWITCH_RELEASE: Duration = Duration::from_millis(20);
+/// 放開 Control 後，新的輸入法生效所需的時間。太早送出的字會落在舊的輸入法。
+const SWITCH_SETTLE: Duration = Duration::from_millis(30);
 /// macOS 預設的連按間隔與容許位移。
 const MULTI_CLICK_TIME: Duration = Duration::from_millis(500);
 const MULTI_CLICK_DISTANCE: f64 = 4.0;
@@ -42,6 +48,8 @@ struct Injector {
     source: Option<CFRetained<CGEventSource>>,
     keyboard: Keyboard,
     modifiers: Vec<KeyCode>,
+    /// 已送出切換輸入法的快速鍵，等待放開 Control。
+    switching: bool,
     position: CGPoint,
     buttons: Vec<u8>,
     click: Option<Click>,
@@ -55,6 +63,7 @@ impl Injector {
             source: CGEventSource::new(CGEventSourceStateID::HIDSystemState),
             keyboard: Keyboard::default(),
             modifiers: Vec::new(),
+            switching: false,
             position: CGPoint::default(),
             buttons: Vec::new(),
             click: None,
@@ -145,6 +154,8 @@ impl Injector {
     }
 
     /// 送出系統預設的「選擇上一個輸入方式」快速鍵 Control + Space。
+    ///
+    /// 等待期間收到的輸入會留在佇列，切換完成後才依序送出，所以不會有字落在舊的輸入法。
     fn switch_input_source(&mut self) {
         // 從 Win + Space 觸發時 Control 已經按住。
         let held = self.modifiers.contains(&keyboard::CONTROL);
@@ -152,7 +163,10 @@ impl Injector {
             self.key(keyboard::CONTROL, true, false);
         }
         self.key(keyboard::SPACE, true, false);
+        thread::sleep(SWITCH_HOLD);
         self.key(keyboard::SPACE, false, false);
+        thread::sleep(SWITCH_RELEASE);
+        self.switching = true;
         if !held {
             self.key(keyboard::CONTROL, false, false);
         }
@@ -173,6 +187,10 @@ impl Injector {
             repeat.into(),
         );
         self.post(event);
+        if self.switching && code == keyboard::CONTROL && !down {
+            self.switching = false;
+            thread::sleep(SWITCH_SETTLE);
+        }
     }
 
     fn button(&mut self, button: u8, down: bool) {
