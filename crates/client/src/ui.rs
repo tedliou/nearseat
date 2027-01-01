@@ -40,6 +40,8 @@ pub mod icon {
     pub const RESTORE: &str = "\u{E923}";
     pub const CLOSE: &str = "\u{E8BB}";
     pub const FULL_SCREEN: &str = "\u{E740}";
+    pub const SOUND: &str = "\u{E767}";
+    pub const MUTED: &str = "\u{E74F}";
     pub const COMPUTER: &str = "\u{E7F4}";
 }
 

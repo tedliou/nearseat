@@ -4,6 +4,7 @@ compile_error!("nearseat-host 只能在 macOS 編譯");
 mod advertise;
 mod annexb;
 mod app;
+mod audio;
 mod capture;
 mod clipboard;
 mod cursor;

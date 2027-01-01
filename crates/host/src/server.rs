@@ -208,7 +208,7 @@ impl Host {
         send.set_priority(1)?;
         task::spawn(answer_pings(send, recv));
         task::spawn(receive(connection.clone(), Clipboard::start(connection)));
-        self.send_video(connection).await
+        self.send_screen(connection).await
     }
 
     /// 確認對方已經配對，還沒配對時顯示 PIN。
@@ -270,11 +270,14 @@ impl Host {
         Ok(())
     }
 
-    async fn send_video(&self, connection: &Connection) -> Result<()> {
+    async fn send_screen(&self, connection: &Connection) -> Result<()> {
         let (frames_tx, mut frames) = mpsc::unbounded_channel();
         let in_flight = InFlight::default();
-        let _capture =
-            task::block_in_place(|| Capture::start(self.bitrate, frames_tx, in_flight.clone()))?;
+        let (sounds_tx, sounds) = mpsc::unbounded_channel();
+        task::spawn(send_sounds(connection.clone(), sounds));
+        let _capture = task::block_in_place(|| {
+            Capture::start(self.bitrate, frames_tx, sounds_tx, in_flight.clone())
+        })?;
         loop {
             let frame = tokio::select! {
                 frame = frames.recv() => frame.context("畫面擷取已停止")??,
@@ -325,6 +328,19 @@ async fn receive_inputs(mut stream: RecvStream) -> Result<()> {
     loop {
         injector.send(Input::read(&mut stream).await?)?;
     }
+}
+
+async fn send_sounds(
+    connection: Connection,
+    mut sounds: mpsc::UnboundedReceiver<Vec<u8>>,
+) -> Result<()> {
+    let mut stream = Channel::Audio.open(&connection).await?;
+    // 資料量很小，但晚到就會聽到中斷，所以優先於影像。
+    stream.set_priority(1)?;
+    while let Some(sound) = sounds.recv().await {
+        stream.write_all(&sound).await?;
+    }
+    Ok(())
 }
 
 async fn send_cursors(connection: Connection) -> Result<()> {
