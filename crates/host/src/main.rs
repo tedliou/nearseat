@@ -12,6 +12,7 @@ mod encoder;
 mod injector;
 mod keyboard;
 mod permissions;
+mod power;
 mod server;
 mod views;
 

@@ -37,8 +37,8 @@ use crate::{
 
 /// 使用者關閉「允許連線」時才會寫入。
 const PAUSED_KEY: &str = "ConnectionsPaused";
-/// 公告失敗時，隔多久重試一次。
-const RETRY_SECONDS: u32 = 5;
+/// 隔多久檢查一次公告與電源。
+const CHECK_SECONDS: u32 = 5;
 
 thread_local! {
     /// 只在主執行緒使用，讓背景事件可以找到介面。
@@ -107,10 +107,13 @@ define_class!(
             if ticks.is_multiple_of(2) {
                 self.refresh_permissions();
             }
-            if ticks.is_multiple_of(RETRY_SECONDS)
-                && let Err(error) = self.ivars().host.retry_advertisement()
-            {
-                eprintln!("{error:#}");
+            if ticks.is_multiple_of(CHECK_SECONDS) {
+                let host = &self.ivars().host;
+                for result in [host.retry_advertisement(), host.refresh_keep_awake()] {
+                    if let Err(error) = result {
+                        eprintln!("{error:#}");
+                    }
+                }
             }
         }
 

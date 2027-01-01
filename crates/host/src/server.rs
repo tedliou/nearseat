@@ -23,6 +23,7 @@ use crate::{
     cursor::{self, Cursor},
     encoder::InFlight,
     injector,
+    power::{self, Activity, KeepAwake},
 };
 
 const GREETING_TIMEOUT: Duration = Duration::from_secs(5);
@@ -66,6 +67,8 @@ pub struct Host {
     session: Mutex<Option<Session>>,
     /// 允許連線時才公告。
     advertisement: Mutex<Option<Advertisement>>,
+    /// 接電源而且允許連線時防止自動睡眠。
+    keep_awake: Mutex<Option<KeepAwake>>,
 }
 
 impl Host {
@@ -84,6 +87,7 @@ impl Host {
             pairing_connection: Mutex::new(None),
             session: Mutex::new(None),
             advertisement: Mutex::new(None),
+            keep_awake: Mutex::new(None),
         }))
     }
 
@@ -113,6 +117,18 @@ impl Host {
             drop(advertisement);
             self.reject_pairing();
             self.disconnect();
+        }
+        Ok(())
+    }
+
+    /// 允許連線而且接著電源時防止自動睡眠。電源或設定改變後呼叫。
+    pub fn refresh_keep_awake(&self) -> Result<()> {
+        let needed = self.is_allowed() && power::is_plugged_in();
+        let mut keep_awake = self.keep_awake.lock().unwrap();
+        if !needed {
+            *keep_awake = None;
+        } else if keep_awake.is_none() {
+            *keep_awake = Some(KeepAwake::start()?);
         }
         Ok(())
     }
@@ -271,6 +287,8 @@ impl Host {
     }
 
     async fn send_screen(&self, connection: &Connection) -> Result<()> {
+        // 螢幕關閉時沒有畫面可以擷取。
+        Activity::default().declare();
         let (frames_tx, mut frames) = mpsc::unbounded_channel();
         let in_flight = InFlight::default();
         let (sounds_tx, sounds) = mpsc::unbounded_channel();
@@ -325,8 +343,14 @@ async fn receive(connection: Connection, clipboard: Clipboard) -> Result<()> {
 
 async fn receive_inputs(mut stream: RecvStream) -> Result<()> {
     let injector = injector::spawn();
+    let mut activity = Activity::default();
     loop {
-        injector.send(Input::read(&mut stream).await?)?;
+        let input = Input::read(&mut stream).await?;
+        // 失去焦點時也會送出放開按鍵，那不是操作。
+        if input != Input::ReleaseAll {
+            activity.declare();
+        }
+        injector.send(input)?;
     }
 }
 
