@@ -1,9 +1,12 @@
 //! 讓 Mac 保持可以連線，並在遠端操作時喚醒螢幕。
 
-use std::time::{Duration, Instant};
+use std::{
+    ffi::c_void,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Result, ensure};
-use objc2_core_foundation::CFString;
+use objc2_core_foundation::{CFRetained, CFString, CFType};
 
 /// 螢幕關閉時間最短是 1 分鐘，間隔要比它短。
 const ACTIVITY_INTERVAL: Duration = Duration::from_secs(20);
@@ -11,7 +14,7 @@ const ASSERTION_ON: u32 = 255;
 /// 視為在這台 Mac 前面操作，會喚醒螢幕並重新計算關閉時間。
 const USER_ACTIVE_LOCAL: u32 = 0;
 
-// 宣告來自 <IOKit/pwr_mgt/IOPMLib.h>。
+// 宣告來自 <IOKit/pwr_mgt/IOPMLib.h> 與 <IOKit/ps/IOPowerSources.h>。
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
     fn IOPMAssertionCreateWithName(
@@ -21,16 +24,30 @@ unsafe extern "C" {
         assertion: *mut u32,
     ) -> i32;
     fn IOPMAssertionRelease(assertion: u32) -> i32;
+    fn IOPSCopyPowerSourcesInfo() -> Option<std::ptr::NonNull<CFType>>;
+    fn IOPSGetProvidingPowerSourceType(snapshot: *const c_void) -> Option<&'static CFString>;
     fn IOPMAssertionDeclareUserActivity(name: &CFString, kind: u32, assertion: *mut u32) -> i32;
 }
 
-/// 接電源時防止系統自動睡眠，捨棄時恢復。使用電池時系統會忽略，螢幕則照常關閉。
+/// 目前是否使用外接電源。無法判斷時視為電池，避免耗盡電量。
+pub fn is_plugged_in() -> bool {
+    unsafe {
+        let Some(snapshot) = IOPSCopyPowerSourcesInfo() else {
+            return false;
+        };
+        let snapshot = CFRetained::from_raw(snapshot);
+        let source = IOPSGetProvidingPowerSourceType((&raw const *snapshot).cast());
+        source.is_some_and(|source| source.to_string() == "AC Power")
+    }
+}
+
+/// 防止系統自動睡眠，捨棄時恢復。螢幕仍會照常關閉，手動睡眠也仍然有效。
 pub struct KeepAwake(u32);
 
 impl KeepAwake {
     pub fn start() -> Result<Self> {
-        let kind = CFString::from_static_str("PreventSystemSleep");
-        let name = CFString::from_static_str("Nearseat 允許連線");
+        let kind = CFString::from_static_str("PreventUserIdleSystemSleep");
+        let name = CFString::from_static_str("Nearseat: connections allowed");
         let mut assertion = 0;
         let status =
             unsafe { IOPMAssertionCreateWithName(&kind, ASSERTION_ON, &name, &mut assertion) };
@@ -61,7 +78,7 @@ impl Activity {
             return;
         }
         self.declared = Some(Instant::now());
-        let name = CFString::from_static_str("Nearseat 遠端操作");
+        let name = CFString::from_static_str("Nearseat: remote input");
         let status = unsafe {
             IOPMAssertionDeclareUserActivity(&name, USER_ACTIVE_LOCAL, &mut self.assertion)
         };

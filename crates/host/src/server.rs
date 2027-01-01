@@ -23,7 +23,7 @@ use crate::{
     cursor::{self, Cursor},
     encoder::InFlight,
     injector,
-    power::{Activity, KeepAwake},
+    power::{self, Activity, KeepAwake},
 };
 
 const GREETING_TIMEOUT: Duration = Duration::from_secs(5);
@@ -67,7 +67,7 @@ pub struct Host {
     session: Mutex<Option<Session>>,
     /// 允許連線時才公告。
     advertisement: Mutex<Option<Advertisement>>,
-    /// 允許連線時防止自動睡眠。
+    /// 接電源而且允許連線時防止自動睡眠。
     keep_awake: Mutex<Option<KeepAwake>>,
 }
 
@@ -109,12 +109,6 @@ impl Host {
 
     /// 開始或停止接受連線。停止時也會中斷目前的連線。
     pub fn set_allowed(&self, allowed: bool) -> Result<()> {
-        let keep_awake = allowed.then(KeepAwake::start).transpose();
-        // 失敗時仍然可以連線，只是 Mac 可能會睡眠。
-        *self.keep_awake.lock().unwrap() = keep_awake.unwrap_or_else(|error| {
-            eprintln!("{error:#}");
-            None
-        });
         let mut advertisement = self.advertisement.lock().unwrap();
         if allowed && advertisement.is_none() {
             *advertisement = Some(Advertisement::start(self.identity.fingerprint())?);
@@ -123,6 +117,18 @@ impl Host {
             drop(advertisement);
             self.reject_pairing();
             self.disconnect();
+        }
+        Ok(())
+    }
+
+    /// 允許連線而且接著電源時防止自動睡眠。電源或設定改變後呼叫。
+    pub fn refresh_keep_awake(&self) -> Result<()> {
+        let needed = self.is_allowed() && power::is_plugged_in();
+        let mut keep_awake = self.keep_awake.lock().unwrap();
+        if !needed {
+            *keep_awake = None;
+        } else if keep_awake.is_none() {
+            *keep_awake = Some(KeepAwake::start()?);
         }
         Ok(())
     }
